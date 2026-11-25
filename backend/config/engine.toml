@@ -1,0 +1,315 @@
+# Tunable engine constants (brief §12: never hard-code these).
+# Changing anything here changes config_hash on the next projection run.
+
+[season]
+current = "2026-27"          # NBA season being played
+espn_year = 2027             # ESPN names a season by the year it ends
+prior = "2025-26"
+prior_bbref_year = 2026
+regular_season_games = 82
+tbd_max_per_team = 4          # more missing than this = a partial schedule, not unscheduled games
+tbd_month = 12               # unscheduled games (NBA Cup window) are estimated on this month's empty days (D49)
+
+[projection]
+alpha = 0.20                 # weight on the recent-form rate (brief: 0.15–0.25); backtest-confirmed (BACKTEST.md)
+alpha_minutes = 0.40         # minutes react to role changes faster: own recency weight (tuned, BACKTEST.md)
+recent_games = 10            # "last 10–15 games"; tuned (BACKTEST.md)
+prior_minutes_cap = 2000     # prior-season minutes beyond this don't add more confidence to the prior
+
+# Career prior (DECISIONS D46): up to 3 past seasons, most recent first, each aged forward to this season.
+[projection.career]
+enabled = true
+season_weights = [1.0, 0.8, 0.6]    # backtested: 1/.6/.35, 1/.4/.2, 1/.7/.5, 1/1/1 all slightly worse
+gap_games = 15               # last season under this many games (or missing) = a gap year (e.g. an injury)
+gap_k_factor = 0.1           # after a gap year the old prior counts a tenth as much (backtested 1, 0.5, 0.25, 0.1: 0.1 best)
+
+# One year of aging, by age in the season being aged (fitted: 757 player-season pairs, 500+ min, 2021-22 → 2024-25;
+# smoothed). rate = per-minute production change, minutes = minutes-per-game change. Same curve for every playstyle:
+# the data showed no difference between shooting/passing and rebounding/shot-blocking profiles after 30.
+[projection.aging]
+enabled = true
+ages    = [19,    20,    21,    22,    23,    24,    25,    26,    27,    28,    29,     30,     31,     32,    33,    34,    35]
+rate    = [0.07,  0.06,  0.04,  0.03,  0.015, 0.01,  0.01,  0.005, 0.0,   0.0,   -0.01,  -0.015, -0.025, -0.04, -0.05, -0.05, -0.05]
+minutes = [0.05,  0.05,  0.035, 0.025, 0.01,  0.0,   0.0,   0.0,   -0.015,-0.02,  -0.035, -0.045, -0.045, -0.05, -0.05, -0.055,-0.06]
+
+# Back from an absence (DECISIONS): project minutes toward his pre-absence level while they're climbing.
+[projection.ramp]
+enabled = true
+min_absence_games = 6        # this many straight missed team games = an absence worth ramping back from (backtest: 6–10 best)
+window_games = 12            # only in his first N games back
+min_games_before = 5         # pre-absence minutes need this many games; else last season's minutes
+carry = 0.6                  # keep this share of the gap between his last 3 games and his pre-absence minutes
+
+# Starting role changes (DECISIONS): a new starter's minutes move this far toward his last 5 games at once.
+[projection.role]
+enabled = true
+weight = 0.3                 # backtest: 0.3 beat 0.5 and 0.7
+
+# Usage trend (DECISIONS): usage over the last N games vs. the season scales usage-driven rates (pts, shots, TO).
+[projection.usage]
+enabled = true
+recent_games = 5
+min_games = 8
+weight = 0.15                # backtest: helps only at a low weight (0.3+ made points projections worse)
+max_change = 0.12
+
+# Stability constants K, in minutes of data (brief §5.2). Larger = slower to trust this season's rate.
+# Tuned by backtest on 2025-26 (BACKTEST.md): the brief's starting values ×0.5.
+[projection.k]
+# Per-stat prior strength (D58): tuned one stat at a time on 2025-26 (BACKTEST.md); steals and turnovers are the noisiest.
+min = 150
+pts = 375
+reb = 300
+ast = 400
+stl = 1200
+blk = 600
+fg3m = 600
+tov = 750
+fga = 200
+fta = 250
+fg3a = 200
+oreb = 200
+dreb = 200
+
+# Percentages shrink toward the prior by attempts, not minutes.
+[projection.k_attempts]
+fg_pct = 300
+ft_pct = 250                 # free-throw shooting is stable: trust this season sooner (D58)
+
+# In-season development (D55): rookies and second-year players keep improving during the season (BACKTEST.md).
+[projection.development]
+enabled = true
+rookie_rate = 0.05           # per-minute production
+rookie_bench_minutes = 0.10  # minutes, for rookies projected between bench_min and bench_max minutes
+bench_min = 15.0
+bench_max = 24.0
+sophomore_rate = 0.05          # 0.03 and 0.07 tested: 0.05 best overall
+sophomore_max_age = 23
+
+[projection.no_prior]
+# Players with no prior season (rookies, returning players) are shrunk toward a pool baseline.
+baseline_min_minutes = 500   # only players with at least this many prior minutes form the baseline
+minutes_per_game = 14.0
+
+[availability]
+# P(plays) by injury status (brief §5.2). "healthy" uses the player's own availability rate, capped.
+out = 0.0
+doubtful = 0.25
+questionable = 0.5
+day_to_day = 0.6
+probable = 0.9
+healthy_cap = 0.95
+healthy_floor = 0.60
+healthy_default = 0.85       # no history at all
+lineup_track_record_weight = 0.5  # lineups/trades/matchups: a healthy player's missed-games history counts half (D53)
+injury_streak_games = 0      # off: leaving out healed injury stretches made games-played predictions worse (BACKTEST.md);
+                             # past absences do predict future ones. Balanced/Per-Game discount them in valuation instead.
+prior_weight = 0.5           # last season's games-played share counts half (its injuries aren't separable)
+out_default_games_missed = 5 # Out with no return estimate: assume this many games missed, then healthy (see DECISIONS.md)
+
+[valuation]
+num_teams = 12
+roster_spots = 13            # starters + bench; pool size N = num_teams × roster_spots
+pool_iterations = 10          # upper bound; stops as soon as the top-N pool stops changing (real data: ~4)
+min_projected_minutes = 6.0  # players below this aren't ranked
+tier_gap = 3.2               # existing app rule: new tier when value drops by more than this…
+tier_max_size = 8            # …or a tier reaches this many players
+
+# Category leagues (D58): how the per-category z-scores add up to a head-to-head value.
+[valuation.h2h]
+enabled = true
+tail_start = 2.0             # beyond ±2.0 a z-score counts tail_slope as much (heavy tails; one category = one win)
+tail_slope = 0.4
+punt_weight = 0.5            # a star's worst category is forgiven up to 50% (owners punt it)…
+punt_full_rank = 25          # …fully for a top-25 player apart from that category…
+punt_zero_rank = 100         # …tapering to none at #100
+
+# Value sources: the existing app's availability multipliers (kept as-is, see DECISIONS.md).
+# played = min(availability_rate / full_credit_rate, 1)
+[valuation.sources.model]
+label = "Balanced"
+base = 0.75                  # per-game mode: value × (base + slope × games-played share); toned down from 0.55 / 0.45
+slope = 0.25
+games_weight = 0.5           # rest-of-season mode: credit half of his track-record missed games (see source_games)
+out_redraft = 0.85           # Out with no return date (was 0.70; D47)
+out_dynasty = 0.90
+out_redraft_season = 0.0     # with a known return date: redraft multiplier if he misses the whole rest of the season (scaled by share missed)
+out_curve = 2.0              # discount = share missed ^ curve: 25% missed → −6%, 50% → −25%, all → −100% (D47; was linear)
+
+[valuation.sources.pergame]
+label = "Per-Game"
+base = 1.0
+slope = 0.0
+games_weight = 0.0           # every remaining game he isn't known to be out for
+out_redraft = 1.0
+out_dynasty = 1.0
+out_redraft_season = 1.0     # with a known return date: redraft multiplier if he misses the whole rest of the season (scaled by share missed)
+
+[valuation.sources.durable]
+label = "Durability"
+base = 0.25
+slope = 0.75
+games_weight = 1.0           # his full track record of missed games
+out_redraft = 0.70           # Out with no return date (was 0.55; D47)
+out_dynasty = 0.85
+out_redraft_season = 0.0     # with a known return date: redraft multiplier if he misses the whole rest of the season (scaled by share missed)
+out_curve = 1.5              # Durability keeps a steeper curve than Balanced: 25% missed → −12.5%
+
+[valuation.availability]
+full_credit_rate = 0.90      # the existing app gave full credit at 74 of 82 games
+
+# Dynasty age curve (existing app): [max_age, multiplier], checked in order.
+[valuation.dynasty]
+youth_bonus_per_year = 1.5
+youth_bonus_below_age = 24
+age_curve = [[21, 1.30], [23, 1.22], [25, 1.12], [27, 1.00], [29, 0.90], [31, 0.76], [33, 0.60], [35, 0.46], [99, 0.32]]
+
+[sources]
+primary_stats = "espn"       # stats.nba.com unreachable from the dev machine; see DECISIONS.md
+live_primary = "espn"
+live_fallback = "espn_cdn"   # ESPN's CDN host (scoreboard ignores the date: always today)
+injuries = ["espn"]          # in priority order; add "rotowire" etc. here once approved (Phase 7)
+bbref_min_interval_seconds = 4.0
+http_timeout_seconds = 20
+http_retries = 3
+espn_min_interval_seconds = 0.5
+
+# ---------------------------------------------------------------- Phase 3: leagues and team strength
+
+[league_defaults]
+num_teams = 12
+roster_slots = { PG = 1, SG = 1, G = 1, SF = 1, PF = 1, F = 1, C = 1, UTIL = 3, BENCH = 3, IR = 2 }
+scoring_type = "categories_h2h"      # points | categories_h2h | roto
+matchup_format = "each_category"     # categories_h2h only: each_category (every cat is a W/L) | most_categories (1 W/L per week)
+categories = ["pts", "reb", "ast", "stl", "blk", "tpm", "fgp", "ftp", "tov"]
+playoff_teams = 6
+regular_season_weeks = 21
+trade_review_hours = 24
+trade_review_mode = "commissioner"
+
+[lineup]
+# Lineup slot -> NBA positions that may fill it
+eligibility = { PG = ["PG"], SG = ["SG"], G = ["PG", "SG"], SF = ["SF"], PF = ["PF"], F = ["SF", "PF"], C = ["C"], UTIL = ["PG", "SG", "SF", "PF", "C"], "SG/SF" = ["SG", "SF"], "G/F" = ["PG", "SG", "SF"], "PF/C" = ["PF", "C"], "F/C" = ["SF", "PF", "C"] }
+
+[variance]
+min_games = 5          # below this many games a player's own game-to-game SD isn't trusted alone
+shrink_games = 10      # weight (in games) of the pool-average coefficient of variation in the blend
+
+[power_rankings]
+# Weights for the blended power score; shown in the UI. Record matters more as the season goes on, so
+# record and all-play weights scale up with completed weeks, up to these values at full season.
+record = 0.25
+all_play = 0.35
+projected = 0.40
+
+[simulation]
+sims = 10000
+trade_sims = 2000
+seed = 20261122
+# Season-long uncertainty in each team's projected strength (injuries, role changes, projection error).
+# Each simulation draws one shock per team per category and applies it to every remaining week, so a team's
+# weeks are correlated. Without this, 10,000 sims are near-certain by midseason. Tune in Phase 6.
+strength_sd_share = 0.07     # counting stats and points: SD as a share of the team's weekly mean
+strength_sd_pct = 0.008      # FG% / FT%: absolute SD (0.8 percentage points)
+strength_sd_ratio = 0.07     # A/TO: share of the mean
+
+# ---------------------------------------------------------------- Phase 4: trades
+
+[trades]
+# Advisory fairness / collusion flags (brief §7.3). Flags never auto-veto.
+flag_playoff_gain_pp = 20      # one side's playoff odds rise by more than this many points…
+flag_playoff_drop_pp = 10      # …while the other side's fall by more than this
+flag_value_gap = 45            # or the 12–100 values sent vs received differ by more than this
+punt_detect_p_win = 0.20       # a category the team wins < 20% of the time vs the league counts as punted
+suggestion_top_players = 10    # per roster, by relevance, to prune the search (brief §7.4)
+suggestion_candidates = 33     # proxy-ranked candidates that get a full evaluation (spread across partners)
+suggestion_results = 10
+suggestion_partner_floor = 0.02  # suggestions may cost the other team at most 2 points of weekly win % on paper (D57)
+suggestion_min_gain = 0.0025   # both sides must gain at least ¼ point of weekly win % (or 0.0025 of a category share): no "+0.0" suggestions
+waiver_upgrades = 13           # before and after a trade, a team swaps every healthy player clearly worse than the best free agents (D51; no real cap, so both sides are treated alike)
+waiver_margin_share = 0.08     # "clearly" = by more than 8% of the team's median player value
+playoff_week_weight = 2.0      # the verdict counts each fantasy playoff week as 2 regular weeks: they decide the title (D50)
+
+# Market check (D57): would the managers agree? Production above waiver level; the best player in a package counts in
+# full, extra players less. The team getting the best player in the deal must give at least as much (minus tolerance).
+[trades.market]
+enabled = true
+per_game_weight = 0.5          # market worth and tiers blend per-game value with rest-of-season value (games he'll play) (D66)
+depth_weights = [1.0, 0.6, 0.35, 0.2]
+premium_per_tier = 0.08        # moving up tiers costs 8% per tier between the best player and the best one going back (D59)…
+max_premium = 0.4              # …capped at 40%
+tolerance = 0.05               # across tiers the buyer may come up to 5% short…
+same_tier_tolerance = 0.15     # …within a tier up to 15% short: players in a tier are near-interchangeable
+max_overpay = 0.3              # and at most 30% above the typical price: a premium, not a fleecing
+
+# Uneven trades (2-for-1 etc.): every roster spot a team opens becomes a streaming spot (DECISIONS).
+[trades.streaming]
+enabled = true
+pool = 8                       # the stand-in's line = average of the best 8 healthy free agents
+games_per_add = 1.25           # a streamed pickup plays ~1.25 games before he's swapped (was 1.5; D48)
+quality = 0.9                  # a streamer is 90% of the top free agents' average: the best ones go fast (D48)
+default_adds_per_week = 7      # leagues without synced rules (the sample league)
+
+# ---------------------------------------------------------------- Phase 5: freshness and live
+
+[schedule]                     # all times US Eastern
+nightly_refresh = "23:00"      # full refresh: rosters, schedule, box scores, injuries, recompute
+catchup_recompute = "03:00"    # second pass after West Coast games finish
+poll_minutes = 15              # between games: pick up new final box scores + injury changes (they trigger a recompute)
+league_sync_minutes = 10        # synced leagues re-read rosters and transactions this often (D65)
+run_with_api = true            # `fh.cli serve` also runs the scheduler (set false to run `fh.cli scheduler` separately)
+
+[live]
+poll_seconds = 45              # while a game is in progress (brief: 30–60 s)
+pregame_minutes = 10           # start polling this long before the first tip
+debounce_seconds = 60          # combine GAME_FINAL / INJURY_STATUS_CHANGED events arriving within this window
+max_event_wait_seconds = 240   # …but never wait longer than this (rankings update within 5 minutes of a final)
+reconcile_tolerance = 0        # stat differences larger than this between sources are logged
+
+# ---------------------------------------------------------------- Expert sentiment (DECISIONS D39)
+
+[sentiment]
+# Expert takes (tools/lockedon/ingest.py) nudge the 12–100 ranking value and, slightly, trade verdicts.
+# Projections, matchup odds and standings stay purely stat-based.
+enabled = true
+digest_dir = "data/expert/locked_on/digests"   # relative to backend/
+max_points = 4.0             # biggest possible move on the 12–100 scale (tier_gap is 3.2: about one tier)
+scale = 2.0                  # score = tanh(sum of take weights / scale); one high-conviction rest-of-season add ≈ +0.46
+window_days = 14             # older takes are ignored
+half_life_days = 3           # a take's weight halves every 3 days: the latest takes dominate
+uncertain_name_weight = 0.5  # takes whose player name may be misheard count half
+trade_production_pct = 0.03  # trade verdicts only: a player at sentiment ±1 is projected ±3% more/less productive
+
+[sentiment.stance]           # direction: + they like him more than his current standing, − less
+add = 1.0
+buy_low = 1.0
+hold = 0.25
+start = 0.4
+stream = 0.3
+sell_high = -1.0
+drop = -1.0
+avoid = -1.0
+sit = -0.4
+injury_note = 0.0            # injuries already come from the injury feed
+note = 0.0
+
+[sentiment.conviction]
+high = 1.0
+medium = 0.6
+low = 0.3
+
+[sentiment.horizon_redraft]
+today = 0.25
+this_week = 0.5
+rest_of_season = 1.0
+dynasty = 0.6
+
+[sentiment.horizon_dynasty]
+today = 0.1
+this_week = 0.25
+rest_of_season = 0.7
+dynasty = 1.0
+
+# Risers and fallers (DECISIONS): only players ranked inside this many, then or now, so deep-bench noise stays out.
+[movers]
+pool_rank = 200
