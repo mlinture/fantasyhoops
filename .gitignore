@@ -25,7 +25,27 @@ dist-ssr
 
 # Backend
 backend/.venv/
-backend/fantasyhoops.db
+.venv/
 backend/data/
+# SQLite database and its WAL/journal side files (hold league data)
+*.db
+*.db-shm
+*.db-wal
+*.db-journal
+*.sqlite
+*.sqlite3
+*.egg-info/
 __pycache__/
+*.py[cod]
 .pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+htmlcov/
+
+# Secrets and local config
+.env
+.env.*
+!.env.example
+*.pem
+*.key
