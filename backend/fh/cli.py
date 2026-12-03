@@ -87,6 +87,7 @@ def main(argv: list[str]) -> None:
         public = "--public" in argv
         if public:
             os.environ["FH_PUBLIC"] = "1"
+            from .api import main as _app  # noqa: F401 - load the app first (admin_auth imports from it)
             from .api.admin_auth import admin_token
             from .api.security import proxy_secret
             admin_token(), proxy_secret()  # create both key files now (and fail early on a short FH_ADMIN_TOKEN)
