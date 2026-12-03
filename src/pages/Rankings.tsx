@@ -1,3 +1,4 @@
+import { RosterControls, arrange, useRosterView } from '../components/RosterControls'
 import { useMemo, useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import { VALUE_SOURCES, catDisplay, type Cat, type Ranked } from '../lib/values'
@@ -62,19 +63,18 @@ export default function Rankings() {
 
   const movers = useMovers(4, 3).data
 
-  const groups = useMemo(() => {
-    const g: { tier: number; items: Ranked[] }[] = []
-    for (const r of rows) {
-      const last = g[g.length - 1]
-      if (last && last.tier === r.tier) last.items.push(r)
-      else g.push({ tier: r.tier, items: [r] })
-    }
-    return g
-  }, [rows])
+  // Sort and group (D69): tiers by value is the default; any other sort or grouping replaces the tier headers.
+  const cats = useMemo(() => (scoring === 'cats' ? league.cats : []), [scoring, league.cats])
+  const [view, setView] = useRosterView(scoring === 'points', cats, 'fh.rankingsView', { sort: 'value', group: 'tier' })
+  const groups = useMemo(
+    () => arrange(rows.map((r) => ({ player_id: r.player.id, r })), view, cats)
+      .map((g) => ({ label: g.label, items: g.items.map((x) => x.r!) })),
+    [rows, view, cats],
+  )
 
   return (
     <div>
-      <SectionTitle sub={`${format === 'dynasty' ? 'Long-term value, age-adjusted' : 'This-season value only'} · ${scoring === 'cats' ? `${league.cats.map((c) => CAT_LABEL[c]).join(' · ')} z-scores` : 'Fantasy points per game, your scoring'} · ${mode === 'total' ? 'rest-of-season totals (expected games included)' : `${sourceLabel} values`}`}>
+      <SectionTitle sub={`${scoring === 'cats' ? `${league.cats.length} categories` : 'Points'} · ${mode === 'total' ? 'rest of season' : 'per game'}${mode === 'total' ? '' : ` · ${sourceLabel}`}`}>
         {format === 'dynasty' ? 'Dynasty' : 'Redraft'} Rankings
       </SectionTitle>
 
@@ -114,11 +114,13 @@ export default function Rankings() {
         </div>
       </div>
 
+      <div className="mt-3">
+        <RosterControls view={view} onChange={setView} points={scoring === 'points'} cats={cats} tiers />
+      </div>
+
       <div className="mt-3 flex flex-wrap items-center justify-between gap-2 text-xs text-muted">
         <span>
-          {scoring === 'points'
-            ? 'Each row: games played, minutes and fantasy points per game this season (your scoring), then the projected FP/G the value uses.'
-            : 'Each row: games played, minutes and points / rebounds / assists this season. Click a player to see how the value is calculated.'}
+          {scoring === 'points' ? 'This season: GP · MIN · FP/G · projected FP/G' : 'This season: GP · MIN · PTS/REB/AST'}
         </span>
         {scoring === 'cats' && (
           <span className="hidden items-center gap-2 lg:flex">
@@ -130,11 +132,14 @@ export default function Rankings() {
 
       <div className="mt-4 space-y-5">
         {groups.map((g) => (
-          <section key={g.tier}>
-            <div className="mb-2 flex items-center gap-3">
-              <span className="font-display text-sm font-bold uppercase tracking-[0.2em] text-accent">Tier {g.tier}</span>
-              <span className="h-px flex-1 bg-gradient-to-r from-line to-transparent" />
-            </div>
+          <section key={g.label || 'all'}>
+            {g.label && (
+              <div className="mb-2 flex items-center gap-3">
+                <span className="font-display text-sm font-bold uppercase tracking-[0.2em] text-accent">{g.label}</span>
+                {view.group !== 'tier' && <span className="text-xs text-faint">{g.items.length}</span>}
+                <span className="h-px flex-1 bg-gradient-to-r from-line to-transparent" />
+              </div>
+            )}
             <Card className="divide-y divide-line/60 overflow-hidden">
               {g.items.map((r) => (
                 <Row key={r.player.id} r={r} cats={scoring === 'cats' ? league.cats : null} statView={statView}
@@ -211,7 +216,7 @@ function Row({ r, cats, statView, owner, mine }: {
       <div className={`hidden sm:block ${cats ? 'lg:hidden' : ''}`}>
         <Sparkline data={r.trend} />
       </div>
-      <div className="w-16 shrink-0 text-right" title="Value on a 12–100 scale. Open the player to see exactly how it's calculated.">
+      <div className="w-16 shrink-0 text-right" title="Value, 12–100">
         <div className="num font-display text-2xl font-bold leading-none">{r.value.toFixed(1)}</div>
         <Change value={r.change} className="text-[11px]" />
       </div>

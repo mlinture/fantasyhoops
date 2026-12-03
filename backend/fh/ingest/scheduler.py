@@ -14,11 +14,21 @@ from ..db import session_scope
 from . import jobs
 from .live import poll_live, process_events, reconcile_sources
 from .espn_league import sync_all_espn
+from .sleeper_league import sync_all_sleeper
+
+
+def sync_platform_leagues(s) -> dict[str, Any]:
+    """Every synced league: ESPN, then Sleeper (D75)."""
+    return {**sync_all_espn(s), **sync_all_sleeper(s)}
 from .recompute import nightly_recompute
 from .trades import run_due
 
 log = logging.getLogger("fh.scheduler")
 TZ = "America/New_York"
+
+
+# Jobs after which the views people open first are rebuilt in the background (D69): new projections or rosters.
+WARM_AFTER = {"nightly_refresh", "catchup_recompute", "sync_espn_leagues"}
 
 
 def _run(name: str, fn) -> None:
@@ -29,6 +39,13 @@ def _run(name: str, fn) -> None:
                 log.info("%s: %s", name, out)
     except Exception:  # noqa: BLE001 - the failure is already in ingestion_runs; keep the scheduler alive
         log.exception("%s failed", name)
+        return
+    if name in WARM_AFTER or (name == "process_events" and isinstance(out, dict) and out.get("processed")):
+        try:
+            from ..api.warm import warm_league
+            warm_league(None, background=True)
+        except Exception:  # noqa: BLE001
+            log.exception("cache warm failed")
 
 
 def nightly_refresh(s) -> dict[str, Any]:
@@ -40,7 +57,7 @@ def nightly_refresh(s) -> dict[str, Any]:
         "injuries": jobs.sync_injuries(s),
         "fantasy_positions": jobs.sync_fantasy_positions(s),
         "recompute": nightly_recompute(s, trigger="nightly"),
-        "espn_leagues": sync_all_espn(s),  # records, results and rosters from ESPN, after the recompute
+        "platform_leagues": sync_platform_leagues(s),  # records, results and rosters from ESPN / Sleeper, after the recompute
     }
 
 
@@ -80,10 +97,15 @@ def add_jobs(sch: BaseScheduler, cfg: dict[str, Any] | None = None) -> None:
     sch.add_job(lambda: run_due(session_scope), "interval", seconds=60, id="trades_due", max_instances=1, coalesce=True)
     sch.add_job(lambda: _run("reconcile_sources", reconcile_sources), "cron", hour=4, minute=30, id="reconcile_sources")
     # Synced leagues' rosters, records and transactions (D65): pickups show up within minutes, not the next night.
-    sch.add_job(lambda: _run("sync_espn_leagues", sync_all_espn), "interval", minutes=int(sched.get("league_sync_minutes", 10)),
+    sch.add_job(lambda: _run("sync_espn_leagues", sync_platform_leagues), "interval", minutes=int(sched.get("league_sync_minutes", 10)),
                 id="league_sync", max_instances=1, coalesce=True)
     # Status news (D62): retirements, season-ending injuries, suspensions flagged for a quick confirm.
     from .status_news import scan_status_news
+    from .news_agent import news_agent_job  # D68: real-life news -> projection changes
+    na = cfg.get("news_agent") or {}
+    if na.get("enabled"):
+        sch.add_job(lambda: _run("news_agent", news_agent_job), "interval", minutes=int(na.get("interval_minutes", 20)),
+                    id="news_agent", max_instances=1, coalesce=True)
     sch.add_job(lambda: _run("scan_status_news", scan_status_news), "interval", minutes=30, id="status_news",
                 max_instances=1, coalesce=True)
 

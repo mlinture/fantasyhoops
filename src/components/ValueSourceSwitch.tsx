@@ -42,8 +42,8 @@ export default function ValueSourceSwitch() {
         <div role="listbox" aria-label="Value source" className="absolute right-0 top-full z-40 mt-2 w-72 overflow-hidden rounded-2xl border border-line bg-panel p-1.5 shadow-2xl">
           <div className="px-3 pt-2 pb-1.5 text-[11px] text-faint">
             {mode === 'total'
-              ? 'Rest-of-season mode already counts expected games, so this applies when you switch back to Per game.'
-              : 'Every value, rank and trade grade in the app uses this.'}
+              ? 'Applies in Per game mode.'
+              : 'Applies to every value on the site.'}
           </div>
           {VALUE_SOURCES.map((s) => {
             const on = s.id === valueSource

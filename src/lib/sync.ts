@@ -6,7 +6,7 @@
 // TODO(verify): the ESPN stat-id table below is from community docs, not an official spec.
 // Check it against a real `?view=mSettings` response before relying on it.
 
-import { DEFAULT_LEAGUE, orderCats, type Cat, type LeagueConfig, type PtsStat, type Weights } from './league'
+import { DEFAULT_LEAGUE, ZERO_WEIGHTS, orderCats, type Cat, type LeagueConfig, type PtsStat, type Weights } from './league'
 
 export type DetectedFormat = 'h2h-cats' | 'h2h-most-cats' | 'roto' | 'h2h-points' | 'season-points'
 
@@ -17,7 +17,7 @@ export interface SyncResult {
   unsupported: string[]
 }
 
-const zeroWeights = (): Weights => ({ pts: 0, reb: 0, ast: 0, stl: 0, blk: 0, tpm: 0, tov: 0, fgm: 0, fga: 0, ftm: 0, fta: 0 })
+const zeroWeights = (): Weights => ({ ...ZERO_WEIGHTS })
 
 // ---------------- ESPN (fantasy.espn.com, game code "fba") ----------------
 // GET https://lm-api-reads.fantasy.espn.com/apis/v3/games/fba/seasons/{year}/segments/0/leagues/{id}?view=mSettings

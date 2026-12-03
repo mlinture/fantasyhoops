@@ -10,9 +10,9 @@ export { CAT_LABEL, type Cat } from './league'
 // Mirrors [valuation.sources] in backend/config/engine.toml.
 export type ValueSource = 'model' | 'pergame' | 'durable'
 export const VALUE_SOURCES: { id: ValueSource; label: string; sub: string }[] = [
-  { id: 'model', label: 'Balanced', sub: 'Production, with half the discount for missed games' },
-  { id: 'pergame', label: 'Per-Game', sub: 'Production only. Only known injuries cost games' },
-  { id: 'durable', label: 'Durability', sub: 'Full discount for missed-games history' },
+  { id: 'model', label: 'Balanced', sub: 'Half-weights missed games' },
+  { id: 'pergame', label: 'Per-Game', sub: 'Ignores missed-games history' },
+  { id: 'durable', label: 'Durability', sub: 'Fully weights missed games' },
 ]
 
 export interface Ranked {

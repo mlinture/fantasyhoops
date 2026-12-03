@@ -20,8 +20,10 @@ from .leagues import add_player, calendar, compute_team_strength
 from .recompute import eastern_today
 
 
-def find_espn_league(s: Session, espn_id: str) -> League | None:
-    for lg in s.scalars(select(League).where(League.external.is_not(None))):
+def find_espn_league(s: Session, espn_id: str, owner: str | None = None) -> League | None:
+    """This owner's copy of an ESPN league (each browser imports its own, D79: never another browser's cookies)."""
+    for lg in s.scalars(select(League).where(League.external.is_not(None), League.owner_visitor_id.is_(owner) if owner is None
+                                             else League.owner_visitor_id == owner)):
         if (lg.external or {}).get("platform") == "espn" and str(lg.external.get("league_id")) == str(espn_id):
             return lg
     return None
@@ -50,9 +52,9 @@ def week_result(e: EspnLeague, mt) -> dict[str, Any] | None:
 
 
 def sync_espn(s: Session, espn_id: str, espn_s2: str | None = None, swid: str | None = None, year: int | None = None,
-              fetch=http_fetch, today: date | None = None) -> dict[str, Any]:
+              fetch=http_fetch, today: date | None = None, owner: str | None = None) -> dict[str, Any]:
     year = year or load_config()["season"]["espn_year"]
-    existing = find_espn_league(s, espn_id)
+    existing = find_espn_league(s, espn_id, owner)
     if existing and not (espn_s2 and swid):
         auth = (existing.external or {}).get("auth") or {}
         espn_s2, swid = auth.get("espn_s2"), auth.get("swid")
@@ -77,7 +79,8 @@ def sync_espn(s: Session, espn_id: str, espn_s2: str | None = None, swid: str | 
 
     lg = existing
     if lg is None:
-        lg = League(name=e.name, settings=settings.to_json(), season=load_config()["season"]["current"], is_sample=False)
+        lg = League(name=e.name, settings=settings.to_json(), season=load_config()["season"]["current"], is_sample=False,
+                    owner_visitor_id=owner)
         s.add(lg)
         s.flush()
     lg.name, lg.settings = e.name, settings.to_json()
@@ -151,7 +154,7 @@ def sync_espn(s: Session, espn_id: str, espn_s2: str | None = None, swid: str | 
         apply_pending_moves(s, lg)
     except Exception as err:  # noqa: BLE001 - history is a bonus; the league itself synced
         tx_count = 0
-        notes_extra.append(f"League activity couldn't be read this time ({err}).")
+        notes_extra.append(f"Couldn't read league activity ({err}).")
     strength = compute_team_strength(s, lg, today)
     return {"league_id": lg.league_id, "name": lg.name, "created": existing is None, "teams": len(e.teams), "transactions": tx_count,
             "my_team_id": mine, "unsupported": e.unsupported, "notes": e.notes + notes_extra + problems,
@@ -220,7 +223,7 @@ def sync_all_espn(s: Session) -> dict[str, Any]:
     for lg in s.scalars(select(League).where(League.external.is_not(None))):
         if (lg.external or {}).get("platform") == "espn":
             try:
-                out[lg.league_id] = sync_espn(s, lg.external["league_id"])["teams"]
+                out[lg.league_id] = sync_espn(s, lg.external["league_id"], owner=lg.owner_visitor_id)["teams"]
             except Exception as err:  # noqa: BLE001 - one league failing shouldn't stop the others
                 out[lg.league_id] = f"failed: {err}"
     return out

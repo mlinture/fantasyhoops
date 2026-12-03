@@ -30,7 +30,8 @@ class LeagueSettings:
     commissioner_team_id: int | None = None  # approves/vetoes in commissioner mode (no accounts yet: a team acts as commissioner)
     trade_offer_hours: int = 48  # an unanswered proposal expires after this long
     veto_share: float = 0.5  # league_vote: share of uninvolved teams whose veto votes stop a trade
-    trade_lock: Literal["game_start", "none"] = "game_start"  # players can't move while their NBA game has started that day
+    trade_lock: Literal["game_start", "none"] = "game_start"
+    lock_in: bool = False  # points leagues where one locked game per player counts each week (Sleeper, D75)  # players can't move while their NBA game has started that day
 
     @property
     def starting_slots(self) -> dict[str, int]:
@@ -52,6 +53,7 @@ class LeagueSettings:
             num_teams=self.num_teams,
             roster_spots=self.roster_size,
             punt=punt,
+            lock_in=self.lock_in and self.scoring_type == "points",
         )
 
     def to_json(self) -> dict[str, Any]:

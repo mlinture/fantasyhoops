@@ -155,15 +155,18 @@ export function InjuryTag({ player, long = false }: { player: Player; long?: boo
   )
 }
 
-export function Segmented<T extends string>({ value, onChange, options }: { value: T; onChange: (v: T) => void; options: { value: T; label: string }[] }) {
+export function Segmented<T extends string>({ value, onChange, options }: { value: T; onChange: (v: T) => void; options: { value: T; label: string; disabled?: boolean; title?: string }[] }) {
   return (
     <div className="inline-flex rounded-xl border border-line bg-panel p-1">
       {options.map((o) => (
         <button
           key={o.value}
           onClick={() => onChange(o.value)}
+          disabled={o.disabled}
+          title={o.title}
           className={`rounded-lg px-3.5 py-1.5 text-sm font-semibold transition ${
-            value === o.value ? 'bg-accent text-black shadow-[0_0_20px_-4px_var(--color-accent)]' : 'text-muted hover:text-ink'
+            value === o.value ? 'bg-accent text-black shadow-[0_0_20px_-4px_var(--color-accent)]'
+              : o.disabled ? 'cursor-not-allowed text-faint opacity-50' : 'text-muted hover:text-ink'
           }`}
         >
           {o.label}

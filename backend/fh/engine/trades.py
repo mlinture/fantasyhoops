@@ -478,7 +478,7 @@ def fairness_flags(m: LeagueModel, outcomes: dict[int, TeamOutcome]) -> list[dic
         loss_t = min(deltas, key=deltas.get)
         if deltas[gain_t] * 100 > tc["flag_playoff_gain_pp"] and -deltas[loss_t] * 100 > tc["flag_playoff_drop_pp"]:
             flags.append({"kind": "playoff_swing", "message":
-                          f"{m.team_names[gain_t]}'s playoff odds rise {deltas[gain_t]:+.0%} while {m.team_names[loss_t]}'s fall {deltas[loss_t]:+.0%}"})
+                          f"playoff odds {m.team_names[gain_t]} {deltas[gain_t]:+.0%}, {m.team_names[loss_t]} {deltas[loss_t]:+.0%}"})
     # A side that sends more players than it gets frees roster spots, each worth about a replacement-level pickup;
     # without this credit every lopsided-count trade (2-for-1, 3-for-1) would look like a giveaway.
     fa = m.free_agents()
@@ -490,8 +490,8 @@ def fairness_flags(m: LeagueModel, outcomes: dict[int, TeamOutcome]) -> list[dic
         gap = (sent - got) - spots * replacement
         if gap > tc["flag_value_gap"]:
             flags.append({"kind": "value_gap", "team_id": t, "message":
-                          f"{m.team_names[t]} sends {sent:.0f} in player value and gets {got:.0f} back"
-                          + (f" (plus {spots} open roster spot{'s' if spots > 1 else ''})" if spots > 0 else "")})
+                          f"{m.team_names[t]} gives {sent:.0f} value for {got:.0f}"
+                          + (f" (+{spots} open spot{'s' if spots > 1 else ''})" if spots > 0 else "")})
     return flags
 
 
@@ -555,14 +555,13 @@ def market_check(m: LeagueModel, items: list[TradeItem]) -> dict[str, Any] | Non
     high = need * (1 + float(mc.get("max_overpay", 0.3)))
     realistic = low <= gives <= high or gets <= 0
     star, st = m.players[best.player_id].name, m.team_names.get(star_team, str(star_team))
-    head = (f"{star} (tier {t_star}) for a tier-{t_back} return" if gap else f"Same tier: {star} and the return (tier {t_star})")
+    head = f"{star} (tier {t_star}) for tier {t_back}" if gap else f"{star}, same tier"
     if realistic:
-        msg = f"{head}: {gives:.1f} back for {gets:.1f} is within the usual range."
+        msg = f"{head}: {gives:.1f} back for {gets:.1f}."
     elif gives < low:
-        msg = (f"{head}: {gives:.1f} back for {gets:.1f}; about {need:.1f} is typical"
-               + (f" when moving up {gap} tier{'s' if gap > 1 else ''}." if gap else "."))
+        msg = f"{head}: {gives:.1f} back for {gets:.1f}. Usually takes about {need:.1f}."
     else:
-        msg = f"{head}: {gives:.1f} back for {gets:.1f} is far above the usual price ({need:.1f})."
+        msg = f"{head}: {gives:.1f} back for {gets:.1f}. Overpaying (usual: {need:.1f})."
     return {"realistic": realistic, "star": star, "star_team": star_team, "gives": round(gives, 1), "gets": round(gets, 1),
             "need": round(need, 1), "tier_star": t_star, "tier_back": t_back, "tier_gap": gap,
             "waiver_level": round(level, 1), "message": msg}
@@ -579,7 +578,7 @@ def sentiment_note(m: LeagueModel, items: list[TradeItem]) -> list[str]:
 
 def summarize(m: LeagueModel, outcomes: dict[int, TeamOutcome]) -> list[str]:
     out = []
-    per = "expected category wins per week" if m.each_category else "win probability per week"
+    per = "cats a week" if m.each_category else ""
     scale = len(m.cats) if m.each_category else 100.0
     for t, o in outcomes.items():
         d = o.delta * scale  # the verdict's number: rest of season + fantasy playoffs (D50)
@@ -588,24 +587,22 @@ def summarize(m: LeagueModel, outcomes: dict[int, TeamOutcome]) -> list[str]:
         downs = [k for k, dv in reversed(cats) if dv < -0.03][:3]
         label = lambda ks: " and ".join(_lab(k) for k in ks)  # noqa: E731
         if m.each_category:
-            line = f"{m.team_names[t]} {'gains' if d >= 0 else 'loses'} {abs(d):.2f} {per}"
+            line = f"{m.team_names[t]}: {d:+.2f} {per}"
         else:
-            line = f"{m.team_names[t]}'s chance of winning a week {'rises' if d >= 0 else 'falls'} {abs(d):.1f} points"
+            line = f"{m.team_names[t]}: weekly win chance {d:+.1f} pts"
             if "fpts" in o.categories:
                 f = o.categories["fpts"]
-                line += f" (projected {fp_text(f['weekly_before'])} → {fp_text(f['weekly_after'])} fantasy points a week)"
+                line += f" ({fp_text(f['weekly_before'])} → {fp_text(f['weekly_after'])} FP a week)"
         parts = []
         if ups:
             parts.append(f"better in {label(ups)}")
         if downs:
             parts.append(f"worse in {label(downs)}")
-        if parts:
-            line += " (" + "; ".join(parts) + ")"
         if o.playoff_delta is not None:
-            line += f"; playoff odds {o.playoff_before:.0%} → {o.playoff_after:.0%}"
+            parts.append(f"playoffs {o.playoff_before:.0%} → {o.playoff_after:.0%}")
         if o.punts:
-            line += f" (ignoring punted {label(o.punts)})"
-        out.append(line + ".")
+            parts.append(f"punting {label(o.punts)}")
+        out.append(" · ".join([line, *parts]))
     return out
 
 
@@ -654,6 +651,21 @@ def weekly_games(m: LeagueModel, p: PlayerModel) -> float:
     return games * lineup_availability(m, p) / len(weeks)
 
 
+def lockin_games(m: LeagueModel, p: PlayerModel) -> float:
+    """Lock-in leagues: a typical week's expected locked score in units of his per-game projection."""
+    from .lockin import week_factor
+    from .model import lineup_availability
+    weeks = m.remaining_weeks
+    if not weeks:
+        return 0.0
+    lc = m.cfg.get("lockin") or {}
+    days = [d for w in weeks for d in w.days() if d >= m.as_of]
+    n = sum(1 for d in days if p.nba_team in m.playing.get(d, set())) / len(weeks)
+    cv = float(lc.get("fallback_cv", 0.35))  # the same spread for everyone (D76)
+    share = weekly_games(m, p) / n if n else 0.0  # injuries and missed-games history
+    return week_factor(max(n, 0.0), lineup_availability(m, p), cv, float(lc.get("sd_shrink", 0.5))) * min(share / max(lineup_availability(m, p), 1e-6), 1.0)
+
+
 def linear_gain(m: LeagueModel, team: int, sens: dict[str, float], totals: dict[str, float], start_rate: float,
                 ins: list[PlayerModel], outs: list[PlayerModel]) -> float:
     """First-order change in a team's weekly share from swapping players (the shortlist proxy)."""
@@ -662,6 +674,8 @@ def linear_gain(m: LeagueModel, team: int, sens: dict[str, float], totals: dict[
     for sign, group in ((1, ins), (-1, outs)):
         for p in group:
             g = weekly_games(m, p) * start_rate
+            if m.settings.lock_in and m.weights:  # one locked game a week counts (D75): his week ≈ a few chances at one score
+                g = lockin_games(m, p)
             for k, sk in sens.items():
                 if k == "fpts":
                     gain += sign * sk * g * sum(p.per_game.get(PROJ_KEY.get(s, s), 0.0) * w for s, w in (m.weights or {}).items())

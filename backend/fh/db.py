@@ -203,6 +203,42 @@ class StatusFlag(Base):
     resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
+class NewsItem(Base):
+    """A news item the news agent has already read (D68): never sent to the model twice."""
+    __tablename__ = "news_items"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    external_id: Mapped[str] = mapped_column(String(128), unique=True)  # espn:<article id> | injury:<report id>
+    source: Mapped[str] = mapped_column(String(16))
+    headline: Mapped[str] = mapped_column(Text)
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    seen_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, index=True)
+    updates: Mapped[int] = mapped_column(Integer, default=0)  # adjustments it produced
+
+
+class NewsAdjustment(Base):
+    """A change the news agent read in the news and applied to the projections (D68): an injury timeline, a minutes
+    limit, a trade, a retirement. Active until it expires, the injury feed reports something newer, or an admin
+    reverts it. Drastic ones the model isn't sure about wait as 'pending' for an admin."""
+    __tablename__ = "news_adjustments"
+    id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
+    player_id: Mapped[int] = mapped_column(ForeignKey("players.player_id"), index=True)
+    kind: Mapped[str] = mapped_column(String(16))  # injury | return | minutes_limit | trade | waived | suspension | season_over | retired | role
+    status: Mapped[str | None] = mapped_column(String(24), nullable=True)  # availability status it sets
+    expected_return: Mapped[date | None] = mapped_column(Date, nullable=True)
+    minutes_cap: Mapped[float | None] = mapped_column(Float, nullable=True)
+    new_team: Mapped[str | None] = mapped_column(String(8), nullable=True)
+    confidence: Mapped[str] = mapped_column(String(8), default="medium")
+    summary: Mapped[str] = mapped_column(Text)
+    headline: Mapped[str] = mapped_column(Text)
+    url: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(String(16))
+    published_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    state: Mapped[str] = mapped_column(String(12), default="active", index=True)  # active | pending | reverted | expired | superseded | noted
+    expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+    resolved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
 class IngestionRun(Base):
     """One row per job run, for the ingestion-health endpoint and empty-result alerts (brief §2.4)."""
     __tablename__ = "ingestion_runs"
@@ -283,6 +319,9 @@ class League(Base):
     # Synced leagues: {"platform": "espn", "league_id", "year", "week_days", "day1", "synced_at", "auth", ...}.
     # "auth" holds the owner's ESPN cookies for private leagues; never returned by the API.
     external: Mapped[dict[str, Any] | None] = mapped_column(JSON, nullable=True)
+    # The browser (visitor cookie) that imported it; only that browser sees it (D79). None: imported before
+    # ownership existed, visible only when running locally until the admin claims it.
+    owner_visitor_id: Mapped[str | None] = mapped_column(String(64), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
@@ -481,6 +520,8 @@ class VisitorPrefs(Base):
     __tablename__ = "visitor_prefs"
     visitor_id: Mapped[str] = mapped_column(String(64), primary_key=True)
     active_config_id: Mapped[int | None] = mapped_column(Integer)  # last saved or loaded configuration
+    active_league_id: Mapped[int | None] = mapped_column(Integer)  # the league last selected
+    my_teams: Mapped[dict[str, int] | None] = mapped_column(JSON)  # league id -> the team picked as "yours"
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, onupdate=utcnow)
 
 
@@ -514,7 +555,10 @@ def get_engine(url: str | None = None):
             # The API, its scheduler and the CLI write to one SQLite file. WAL lets reads go on during a write, and a
             # busy timeout makes a second writer wait instead of failing with "database is locked".
             from sqlalchemy import event
-            eng = create_engine(url, future=True, connect_args={"timeout": 30})
+            # Pool: every API worker thread (40) plus the scheduler and cache warm-up can hold a connection at once.
+            # The default 5 + 10 ran out on a busy page load: requests waited 30 s, then failed with a 500 (D74).
+            eng = create_engine(url, future=True, connect_args={"timeout": 30, "check_same_thread": False},
+                                pool_size=20, max_overflow=60, pool_timeout=60)
 
             @event.listens_for(eng, "connect")
             def _pragmas(conn, _rec):  # noqa: ANN001

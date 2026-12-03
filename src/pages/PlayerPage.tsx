@@ -86,12 +86,12 @@ export default function PlayerPage() {
                 {p.injury === 'OUT' && (
                   <p className="mt-1 text-xs text-down/90">
                     {detail?.availability?.long_term === 'career'
-                      ? 'Retired or stepped away from basketball: no value this season or in dynasty.'
+                      ? 'Retired.'
                       : detail?.availability?.long_term === 'season'
-                      ? 'Out for the season: no redraft value.'
+                      ? 'Out for the season.'
                       : p.expectedReturn
-                      ? `Expected to miss ${p.gamesOut ?? 'several'} game${p.gamesOut === 1 ? '' : 's'} (projected return). Values and projections treat the player as out until then.`
-                      : 'No return date yet: projections assume the next few games are missed.'}
+                      ? `Out about ${p.gamesOut ?? 'several'} more game${p.gamesOut === 1 ? '' : 's'}.`
+                      : 'No return date yet.'}
                     {detail?.availability?.note && <span className="mt-0.5 block text-faint">“{detail.availability.note}”</span>}
                   </p>
                 )}
@@ -105,15 +105,15 @@ export default function PlayerPage() {
                   <span className="rounded-full bg-white/5 px-2.5 py-1">Overall #{r.rank}</span>
                   <span className="rounded-full bg-accent-soft px-2.5 py-1 text-accent">Tier {r.tier}</span>
                   <span className="num rounded-full bg-white/5 px-2.5 py-1"
-                    title={`Team games left, minus games already known to be missed. The value uses about ${r.expectedGames.toFixed(0)}, after the missed-games history.`}>
+                    title={`About ${r.expectedGames.toFixed(0)} expected`}>
                     {r.gamesLeft ?? r.expectedGames.toFixed(0)} games left
                   </span>
                   {league.scoring === 'points' && (
-                    <span className="num rounded-full bg-white/5 px-2.5 py-1" title="Fantasy points per game under your League-page scoring">
+                    <span className="num rounded-full bg-white/5 px-2.5 py-1" title="Fantasy points per game">
                       {r.season ? `${fmtFp(r.season.fpts)} FP/G this season · ` : ''}proj {fmtFp(r.fpts)}
                     </span>
                   )}
-                  <span className="num rounded-full bg-white/5 px-2.5 py-1" title="Value over a replacement-level player, per game">
+                  <span className="num rounded-full bg-white/5 px-2.5 py-1" title="Value over a waiver-level player, per game">
                     VORP {r.vorpPerGame >= 0 ? '+' : ''}{r.vorpPerGame.toFixed(2)}/g
                   </span>
                 </div>
@@ -122,7 +122,7 @@ export default function PlayerPage() {
                 <div className="text-xs font-bold uppercase tracking-widest text-muted">{format} value</div>
                 <a href="#value" onClick={(e) => { e.preventDefault(); document.getElementById('value')?.scrollIntoView({ behavior: 'smooth' }) }}
                   className="num block font-display text-6xl font-bold leading-none decoration-accent/50 decoration-dotted underline-offset-8 hover:underline"
-                  title="See how this value is calculated">{r.value.toFixed(1)}</a>
+                  title="How this is calculated">{r.value.toFixed(1)}</a>
                 <Change value={r.change} className="text-sm" /> <span className="text-xs text-faint">30d · {sourceLabel}</span>
               </div>
             </div>
@@ -178,8 +178,7 @@ export default function PlayerPage() {
                 )}
               </div>
               <ValueChart values={r.trend} dates={trendDates} />
-              <p className="mt-1 text-[11px] text-faint">Weekly value under your current settings. Hover (or tap, or use the arrow keys) to see each week.</p>
-            </Card>
+                          </Card>
           </section>
         </div>
 
@@ -187,7 +186,7 @@ export default function PlayerPage() {
           <Card className="p-5">
             <div className="mb-4 flex items-baseline justify-between">
               <h2 className="font-display text-xl font-bold uppercase">Projected per game</h2>
-              <span className="text-xs text-faint">rest of season · shaded vs. player pool</span>
+              <span className="text-xs text-faint">rest of season</span>
             </div>
             <div className="grid grid-cols-3 gap-2 sm:grid-cols-6">
               {stats.map(([k, v, c]) => (
@@ -268,7 +267,11 @@ type GameRow = PlayerDetail['recent_games'][number]
 
 /** Fantasy points for one game under the League-page point values. */
 function gameFp(g: GameRow, w: Record<string, number>): number {
-  return PTS_STATS.reduce((sum, k) => sum + (w[k] ?? 0) * (g[k] ?? 0), 0)
+  const line = g as unknown as Record<string, number>
+  const tens = (['pts', 'reb', 'ast', 'stl', 'blk'] as const).filter((k) => (line[k] ?? 0) >= 10).length
+  const bonus: Record<string, number> = { dd: +(tens >= 2), td: +(tens >= 3), pts40: +((line.pts ?? 0) >= 40), pts50: +((line.pts ?? 0) >= 50),
+    reb20: +((line.reb ?? 0) >= 20), ast15: +((line.ast ?? 0) >= 15) }
+  return PTS_STATS.reduce((sum, k) => sum + (w[k] ?? 0) * (bonus[k] ?? line[k] ?? 0), 0)
 }
 
 function FantasyPoints({ seasonFp, seasonGp, projected, detail, weights }: {
@@ -289,7 +292,7 @@ function FantasyPoints({ seasonFp, seasonGp, projected, detail, weights }: {
       <Card className="p-5">
         <div className="mb-4 flex items-baseline justify-between">
           <h2 className="font-display text-xl font-bold uppercase">Fantasy points</h2>
-          <span className="text-xs text-faint">per game · your League-page scoring</span>
+          <span className="text-xs text-faint">per game</span>
         </div>
         <div className="grid grid-cols-3 gap-2">
           {tiles.map(([label, v, sub]) => (

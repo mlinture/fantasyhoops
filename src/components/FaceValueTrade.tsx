@@ -105,7 +105,7 @@ export default function FaceValueTrade({ all: raw, owner, hasLeague, perGame }: 
           </div>
           {market && (
             <div className={`mt-4 rounded-xl p-3 text-xs ${market.ok ? 'bg-up/10' : 'bg-gold/10'}`}>
-              <b className={market.ok ? 'text-up' : 'text-gold'}>{market.ok ? 'Market check: realistic.' : 'Market check: unlikely to be accepted.'}</b>{' '}
+              <b className={market.ok ? 'text-up' : 'text-gold'}>{market.ok ? 'Realistic.' : 'Unlikely to be accepted.'}</b>{' '}
               <span className="text-ink/85">
                 {market.gap ? `${market.star} (tier ${market.tStar}) for a tier-${market.tBack} return` : `Same tier: ${market.star} and the return (tier ${market.tStar})`}
                 {': '}{market.gives.toFixed(1)} back for {market.gets.toFixed(1)}
@@ -115,10 +115,7 @@ export default function FaceValueTrade({ all: raw, owner, hasLeague, perGame }: 
               </span>
             </div>
           )}
-          <p className="mt-3 text-[11px] text-faint">
-            Ranking values under your current settings{perGame ? ', blended with the share of the rest of the season each player is expected to play' : ''}. Empty spots in uneven trades are filled from waivers, best free agent first.
-            Market value counts production above waiver level; extra players count less. For roster and weekly-odds impact, use "With teams".
-          </p>
+          <p className="mt-3 text-[11px] text-faint">Uneven trades fill open spots from waivers.</p>
           {(a.length > 0 || b.length > 0) && (
             <div className="mt-2 text-right"><button onClick={() => { setA([]); setB([]) }} className="text-xs font-semibold text-faint hover:text-ink">Reset</button></div>
           )}
@@ -155,7 +152,7 @@ function Receives({ title, ids, fill, byId, waivers, total, onOpen, onRemove }: 
           const w = waivers[Math.min(k, waivers.length - 1)]
           return (
             <div key={`w${k}`} className="flex items-center justify-between gap-2 rounded-xl border border-dashed border-line/70 px-3 py-2 text-sm text-muted"
-              title="An empty roster spot, filled from waivers: each extra add is the next-best free agent">
+              title="Open roster spot, filled from waivers">
               <span className="min-w-0 truncate">Add #{k + 1}: {w?.player.name ?? 'waiver pickup'}</span>
               <span className="num font-display text-base font-bold text-ink/80">{(w?.value ?? 0).toFixed(1)}</span>
             </div>

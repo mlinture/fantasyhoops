@@ -1,4 +1,5 @@
-"""Value breakdown matches the rankings; season averages are real; the sample league follows the viewer's scoring."""
+"""Value breakdown matches the rankings; season averages are real; leagues keep their own scoring; sample leagues
+are never served (D79)."""
 
 from __future__ import annotations
 
@@ -58,22 +59,10 @@ def test_rankings_carry_real_season_averages(client):
     assert any(x["season"] and "z" in x["season"] for x in cats)
 
 
-def test_sample_league_follows_viewer_scoring_real_league_keeps_its_own(client):
+def test_leagues_keep_their_own_scoring_and_sample_leagues_are_gone(client):
     q = f"scoring=points&weights={json.dumps(POINTS)}"
-    sample = client.get(f"/api/leagues/{client.ids['sample']}?{q}").json()
     real = client.get(f"/api/leagues/{client.ids['real']}?{q}").json()
-    assert sample["scoring_type"] == "points" and sample["follows_your_scoring"] is True
     assert real["scoring_type"] == "categories_h2h" and real["follows_your_scoring"] is False
-    pr = client.get(f"/api/leagues/{client.ids['sample']}/power-rankings?{q}").json()
-    assert pr["scoring_type"] == "points"
-    # Points leagues: one result per week, so wins + losses + ties = completed weeks
-    for t in pr["teams"]:
-        r = t["record"]
-        assert r["w"] + r["l"] + r["t"] <= 10
-    team = sample["teams"][0]
-    items = [{"from_team": team["team_id"], "to_team": sample["teams"][1]["team_id"], "player_id": int(team["roster"][0]["player_id"])},
-             {"from_team": sample["teams"][1]["team_id"], "to_team": team["team_id"], "player_id": int(sample["teams"][1]["roster"][0]["player_id"])}]
-    ev = client.post("/api/trades/evaluate", json={"league_id": client.ids["sample"], "items": items,
-                                                   "scoring": {"scoring": "points", "weights": POINTS}}).json()
-    assert ev["scoring_type"] == "points" and ev["unit"] == "win probability per week"
-    assert "fpts" in next(iter(ev["teams"].values()))["categories"]
+    assert client.get(f"/api/leagues/{client.ids['sample']}?{q}").status_code == 404
+    assert client.get(f"/api/rankings?league_id={client.ids['sample']}").status_code == 404
+    assert [lg["league_id"] for lg in client.get("/api/leagues").json()] == [client.ids["real"]]

@@ -5,10 +5,10 @@
   injuries    injury report only
   recompute   projections + values only
   coverage    print ID-mapping coverage
-  sample-league  (re)create the 12-team sample league and score it
   backtest    project a past season from data before several cutoffs, compare with what happened, write BACKTEST.md
   backfill-season SEASON   one-time: a past season's schedule + box scores (e.g. 2025-26) and the season before's totals (backtests)
-  serve       run the API on 127.0.0.1:8000, with the scheduled jobs (--no-scheduler to skip them)
+  serve       run the API on 127.0.0.1:8000, with the scheduled jobs (--no-scheduler to skip them).
+              --public: behind the hosted site (D79): requires the proxy secret, rate limits, Secure cookies, no docs
   scheduler   run the scheduled jobs (brief §3) in the foreground
 """
 
@@ -31,18 +31,7 @@ def bootstrap() -> None:
         print("box scores:", len(done))
         print("injuries:", jobs.sync_injuries(s))
         print("recompute:", json.dumps(nightly_recompute(s, trigger="bootstrap"), default=str))
-        ensure_sample_league(s)
         print("coverage:", jobs.mapping_coverage(s))
-
-
-def ensure_sample_league(s, force: bool = False) -> None:
-    from sqlalchemy import select
-    from .db import League
-    from .ingest.leagues import compute_team_strength, create_sample_league
-    from .ingest.recompute import eastern_today
-    if force or s.scalar(select(League.league_id).limit(1)) is None:
-        lg = create_sample_league(s)
-        print("sample league:", compute_team_strength(s, lg, eastern_today()))
 
 
 def refresh() -> None:
@@ -77,9 +66,6 @@ def main(argv: list[str]) -> None:
         from .ingest.backtest import backtest
         with session_scope() as s:
             print(json.dumps(backtest(s, argv[2] if len(argv) > 2 else "2025-26"), indent=2))
-    elif cmd == "sample-league":
-        with session_scope() as s:
-            ensure_sample_league(s, force=True)
     elif cmd == "coverage":
         with session_scope() as s:
             print(json.dumps(jobs.mapping_coverage(s), indent=2))
@@ -98,7 +84,19 @@ def main(argv: list[str]) -> None:
         if load_config()["schedule"]["run_with_api"] and "--no-scheduler" not in argv:
             os.environ["FH_SCHEDULER"] = "1"
             logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-        uvicorn.run("fh.api.main:app", host="127.0.0.1", port=8000)
+        public = "--public" in argv
+        if public:
+            os.environ["FH_PUBLIC"] = "1"
+            from .api.admin_auth import admin_token
+            from .api.security import proxy_secret
+            admin_token(), proxy_secret()  # create both key files now (and fail early on a short FH_ADMIN_TOKEN)
+            print("Public mode: only requests through the site's proxy are answered.")
+        # Bound to this machine only; the tunnel connects locally. In public mode forwarded headers aren't trusted
+        # (the client IP comes from the proxy, checked by its secret).
+        uvicorn.run("fh.api.main:app", host="127.0.0.1", port=8000, proxy_headers=not public, server_header=False)
+        # The server has stopped: end the process even if a scheduled job's worker thread is mid-run, so a stopped
+        # server can't keep syncing leagues with old code in the background.
+        os._exit(0)
     elif cmd == "scheduler":
         from .ingest.scheduler import run_forever
         run_forever()

@@ -39,6 +39,7 @@ min_absence_games = 6        # this many straight missed team games = an absence
 window_games = 12            # only in his first N games back
 min_games_before = 5         # pre-absence minutes need this many games; else last season's minutes
 carry = 0.6                  # keep this share of the gap between his last 3 games and his pre-absence minutes
+max_missed_since = 0         # back, then missing team games again (out of the rotation, not healing): no ramp (D78)
 
 # Starting role changes (DECISIONS): a new starter's minutes move this far toward his last 5 games at once.
 [projection.role]
@@ -52,6 +53,31 @@ recent_games = 5
 min_games = 8
 weight = 0.15                # backtest: helps only at a low weight (0.3+ made points projections worse)
 max_change = 0.12
+
+# Teammate minutes (D67): an absent teammate's minutes go to the players at his position; a returning or new one
+# takes some back. Backtest (every 2025-26 game, 2026-27 held out): minutes error -3.9% / -4.4%.
+[projection.teammates]
+enabled = true
+absent_share = 0.5           # share of a newly absent teammate's minutes passed on (0.5 beat 0.25, 0.75, 1.0)
+return_share = 0.25          # share taken back by a returning / arriving teammate (0.25 beat 0.5, 0.75)
+return_threshold = 0.25      # only when his presence rises by at least this much vs. the player's games so far
+min_change = 0.1             # presence drop below this is noise (rest days)
+min_minutes = 12.0           # only teammates who play this much move minutes
+min_games = 5                # a player needs this many games with the team to receive minutes
+recent_games_present = 3     # newly absent = played in >= 3 of the team's last 5 games (older absences are in his recent form)
+max_minutes = 42.0
+position_weights = [1.0, 0.5, 0.2, 0.05]  # same / adjacent / two apart / further (PG SG SF PF C)
+
+# Opponent adjustment, this week's games only (D72): pace and what the opponent allows, per stat. Backtest (2025-26 tuned,
+# 2026-27 held out): fantasy-point error per game -0.50% / -0.19%. Back-to-backs showed no effect and aren't adjusted.
+[projection.matchup]
+enabled = true
+pace_weight = 1.0            # 0.5 / 1.0 / 1.5 tried: 1.0 and 1.5 tie, 1.0 kept
+defense_weight = 1.0         # 1.0 / 1.25 / 1.5 tie; 1.0 kept
+defense_k = 25               # opponent games for half weight on its defense numbers (10 and 25 tie; 25 is steadier)
+position_share = 0.5         # half team-wide defense, half defense vs. his position group (G / F / C)
+min_games = 5                # opponent needs this many games before it moves anything
+max_change = 0.15            # cap per stat, either way
 
 # Stability constants K, in minutes of data (brief §5.2). Larger = slower to trust this season's rate.
 # Tuned by backtest on 2025-26 (BACKTEST.md): the brief's starting values ×0.5.
@@ -99,7 +125,7 @@ questionable = 0.5
 day_to_day = 0.6
 probable = 0.9
 healthy_cap = 0.95
-healthy_floor = 0.60
+healthy_floor = 0.50  # D78: 0.6→0.5, games-played RMSE 0.322→0.314, min/team-game 7.938→7.950
 healthy_default = 0.85       # no history at all
 lineup_track_record_weight = 0.5  # lineups/trades/matchups: a healthy player's missed-games history counts half (D53)
 injury_streak_games = 0      # off: leaving out healed injury stretches made games-played predictions worse (BACKTEST.md);
@@ -256,8 +282,34 @@ default_adds_per_week = 7      # leagues without synced rules (the sample league
 nightly_refresh = "23:00"      # full refresh: rosters, schedule, box scores, injuries, recompute
 catchup_recompute = "03:00"    # second pass after West Coast games finish
 poll_minutes = 15              # between games: pick up new final box scores + injury changes (they trigger a recompute)
-league_sync_minutes = 10        # synced leagues re-read rosters and transactions this often (D65)
+league_sync_minutes = 5         # synced leagues re-read rosters and transactions this often (D65, D69)
+roster_stale_minutes = 3        # a page opened on rosters older than this starts a background re-sync (never waits on it)
 run_with_api = true            # `fh.cli serve` also runs the scheduler (set false to run `fh.cli scheduler` separately)
+
+# News agent (D68): reads ESPN's NBA news and the injury notes, asks Claude what changed, and applies it to the
+# projections (injury timelines, minutes limits, trades, suspensions, retirements). Admin page: review / revert.
+[waivers]
+stream_ros_tolerance = 3.0     # a stream may only drop someone worth at most this much more rest of season (value points, D70)
+drop_min_gain = 3.0            # a pickup-for-drop swap is suggested only when it gains this much (value + signals, D71)
+drop_min_ros = 1.0             # a drop row needs a replacement worth at least this much more rest of season (D71)
+
+[news_agent]
+enabled = true
+interval_minutes = 20          # only calls the model when there's something new
+model = "sonnet"
+claude_bin = "/opt/homebrew/bin/claude"
+timeout_seconds = 600
+max_items = 40                 # per run, newest first
+first_lookback_hours = 24
+
+[news_agent.expire_days]       # an adjustment without its own end date lasts this long
+minutes_limit = 10
+trade = 4                      # the roster feed has caught up by then
+signing = 4
+waived = 4
+return = 3
+role = 14
+default = 10
 
 [live]
 poll_seconds = 45              # while a game is in progress (brief: 30–60 s)
@@ -313,3 +365,11 @@ dynasty = 1.0
 # Risers and fallers (DECISIONS): only players ranked inside this many, then or now, so deep-bench noise stays out.
 [movers]
 pool_rank = 200
+
+[lockin]
+# Lock-in points leagues (Sleeper, D75): one locked game per player per week counts.
+sd_shrink = 0.5         # decision spread = this × fallback_cv × mean, the same for every player (D76: own spread didn't change what was banked)
+recent_games = 30       # his fantasy-point spread comes from his last this-many games
+sd_prior_games = 10     # ... blended with fallback_cv × his mean, worth this many games
+fallback_cv = 0.35      # median game-to-game spread ÷ mean (2025-26 0.353, 2026-27 0.330)
+games_per_week = 3.5    # typical NBA games per team per week, for rest-of-season values

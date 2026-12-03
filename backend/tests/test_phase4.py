@@ -135,7 +135,7 @@ def test_lopsided_two_for_one_is_not_fair_just_because_values_add_up():
     # The engine's verdict comes from projected outcomes, and the two sides are not mirror images of a value sum.
     assert star_side.delta != pytest.approx(-depth_side.delta, abs=1e-3)
     assert star_side.forced_drops and depth_side.pickups
-    assert any("expected category wins" in line for line in ev.summary)
+    assert any("cats a week" in line for line in ev.summary)
 
 
 def test_punting_changes_a_teams_valuation():

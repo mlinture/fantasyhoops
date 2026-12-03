@@ -1,5 +1,6 @@
 import { NavLink, Outlet, useLocation } from 'react-router-dom'
 import ValueSourceSwitch from './ValueSourceSwitch'
+import LeagueSwitcher from './LeagueSwitcher'
 import { useData } from '../lib/settings'
 import { formatAsOf } from '../lib/api'
 
@@ -19,28 +20,36 @@ function Icon({ d }: { d: string }) {
 }
 
 export default function Layout() {
-  const { rankings, loading, error } = useData()
+  const { rankings, loading, error, switching, leagues } = useData()
+  // Team pages need an imported league; until then the tab is shown grayed out and leads to the import page.
+  const noLeague = leagues != null && leagues.length === 0
+  const navTo = (to: string) => (noLeague && to === '/team' ? '/league' : to)
+  const grayed = (to: string) => noLeague && to === '/team'
   // The trade calculator's three columns need more room than the other pages.
   const wide = useLocation().pathname.startsWith('/trade')
   return (
     <div className="min-h-dvh pb-24 md:pb-10">
       <header className="sticky top-0 z-30 border-b border-line/70 bg-bg/80 backdrop-blur-lg">
-        <div className={`mx-auto flex h-14 items-center justify-between px-4 ${wide ? 'max-w-7xl' : 'max-w-5xl'}`}>
-          <NavLink to="/" className="flex items-center gap-2">
-            <span className="grid size-8 place-items-center rounded-lg bg-accent text-lg">🏀</span>
-            <span className="font-display text-2xl font-extrabold uppercase tracking-wide">
-              Fantasy<span className="text-accent">Hoops</span>
-            </span>
-          </NavLink>
+        <div className={`mx-auto flex h-14 items-center justify-between gap-3 px-4 ${wide ? 'max-w-7xl' : 'max-w-5xl'}`}>
+          <div className="flex min-w-0 items-center gap-3">
+            <NavLink to="/" className="flex shrink-0 items-center gap-2" aria-label="FantasyHoops home">
+              <span className="grid size-8 place-items-center rounded-lg bg-accent text-lg">🏀</span>
+              <span className="hidden font-display text-2xl font-extrabold uppercase tracking-wide lg:inline">
+                Fantasy<span className="text-accent">Hoops</span>
+              </span>
+            </NavLink>
+            <LeagueSwitcher />
+          </div>
           <div className="flex items-center gap-2">
           <nav className="hidden gap-1 md:flex">
             {NAV.map((n) => (
               <NavLink
                 key={n.to}
-                to={n.to}
+                to={navTo(n.to)}
                 end={n.to === '/'}
+                title={grayed(n.to) ? 'Import a league first' : undefined}
                 className={({ isActive }) =>
-                  `rounded-lg px-3.5 py-2 text-sm font-semibold transition ${isActive ? 'bg-accent-soft text-accent' : 'text-muted hover:text-ink'}`
+                  `rounded-lg px-3.5 py-2 text-sm font-semibold transition ${grayed(n.to) ? 'text-faint opacity-50' : isActive ? 'bg-accent-soft text-accent' : 'text-muted hover:text-ink'}`
                 }
               >
                 {n.label}
@@ -50,11 +59,12 @@ export default function Layout() {
           <ValueSourceSwitch />
           </div>
         </div>
+        {switching && rankings && <div className="absolute inset-x-0 bottom-0 h-0.5 overflow-hidden"><div className="h-full w-1/3 animate-[slide_1s_ease-in-out_infinite] bg-accent" /></div>}
       </header>
 
       <main className={`mx-auto px-4 pt-6 ${wide ? 'max-w-7xl' : 'max-w-5xl'}`}>
         {rankings ? (
-          <Outlet />
+          <div className={`transition-opacity duration-200 ${switching ? 'pointer-events-none opacity-50' : ''}`}><Outlet /></div>
         ) : error ? (
           <ApiError message={error} />
         ) : (
@@ -75,9 +85,9 @@ export default function Layout() {
           {NAV.map((n) => (
             <NavLink
               key={n.to}
-              to={n.to}
+              to={navTo(n.to)}
               end={n.to === '/'}
-              className={({ isActive }) => `flex flex-col items-center gap-1 py-2.5 text-[11px] font-semibold ${isActive ? 'text-accent' : 'text-muted'}`}
+              className={({ isActive }) => `flex flex-col items-center gap-1 py-2.5 text-[11px] font-semibold ${grayed(n.to) ? 'text-faint opacity-50' : isActive ? 'text-accent' : 'text-muted'}`}
             >
               <Icon d={n.icon} />
               {n.label}
@@ -106,9 +116,7 @@ function ApiError({ message }: { message: string }) {
     <div className="mx-auto max-w-lg rounded-2xl border border-line bg-card p-6 text-center">
       <h1 className="font-display text-2xl font-bold uppercase">Can't load rankings</h1>
       <p className="mt-2 text-sm text-muted">{message}</p>
-      <p className="mt-4 text-xs text-faint">
-        Start the API with <code className="rounded bg-white/5 px-1.5 py-0.5">cd backend && .venv/bin/python -m fh.cli serve</code>
-      </p>
+      <p className="mt-4 text-xs text-faint">The server may be offline. Try again in a few minutes.</p>
     </div>
   )
 }

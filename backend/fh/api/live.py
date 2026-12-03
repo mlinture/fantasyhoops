@@ -70,7 +70,7 @@ def live_matchups(league_id: int, scoring: str | None = None, cats: str | None =
         tot["_games"] = games
         totals[t] = tot
 
-    platform = espn_live(s, lg, week.number, m)
+    platform = espn_live(s, lg, week.number, m) or sleeper_live(s, lg, week.number)
     out = []
     for a, b in m.schedule.get(week.number, []):
         now_a, now_b = scores_from_totals(m, totals[a]), scores_from_totals(m, totals[b])
@@ -87,7 +87,40 @@ def live_matchups(league_id: int, scoring: str | None = None, cats: str | None =
         })
     t = live_as_of(s)
     return {"data_as_of": iso(t) if t else iso(datetime.now(timezone.utc)), "week": week.number, "keys": m.keys, "matchups": out,
-            "source": "espn" if platform else "box_scores"}
+            "source": (lg.external or {}).get("platform", "espn") if platform else "box_scores"}
+
+
+def sleeper_live(s: Session, lg, week_number: int) -> dict[tuple[int, int], tuple[dict[str, float], dict[str, float]]] | None:
+    """This week's scores from Sleeper (cached a minute): in lock-in leagues only the platform knows which games are
+    locked, so its total is the score (D75)."""
+    import time
+    from ..db import FantasyTeam
+    from ..sources.sleeper import fetch_matchups
+    ext = lg.external or {}
+    if ext.get("platform") != "sleeper":
+        return None
+    key = (lg.league_id, week_number, "sleeper")
+    hit = _espn_live_cache.get(key)
+    if hit and time.time() - hit[0] < 60:
+        return hit[1]
+    try:
+        rows = fetch_matchups(ext["league_id"], week_number)
+    except Exception:  # noqa: BLE001 - fall back to the last sync's board
+        pts = {int(k): float(v) for k, v in ((ext.get("board") or {}).get("team_points") or {}).items()}
+        rows = None
+    by_roster = {(t.external or {}).get("sleeper_roster_id"): t.fantasy_team_id
+                 for t in s.scalars(select(FantasyTeam).where(FantasyTeam.league_id == lg.league_id))}
+    if rows is not None:
+        pts = {by_roster[int(r["roster_id"])]: float(r.get("points") or 0) for r in rows if int(r["roster_id"]) in by_roster}
+    if not pts:
+        return None
+    out = {}
+    for a in pts:
+        for b in pts:
+            if a != b:
+                out[(a, b)] = ({"fpts": pts[a], "games": 0}, {"fpts": pts[b], "games": 0})
+    _espn_live_cache[key] = (time.time(), out)
+    return out
 
 
 _espn_live_cache: dict[tuple, tuple[float, dict]] = {}

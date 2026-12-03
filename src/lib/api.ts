@@ -1,10 +1,12 @@
-// Thin client for the backend API (Vite proxies /api to the FastAPI server in development).
+// Thin client for the backend API (Vite proxies /api to the FastAPI server in development; the hosted site's
+// proxy function forwards it in production).
 import type { LeagueConfig } from './league'
 import { PTS_STATS } from './league'
 import type { Format, Mode, Ranked, ValueSource } from './values'
 
 export interface RankingsResponse {
   data_as_of: string
+  run_id?: number
   as_of_date: string
   history_dates: string[]
   mode: Mode
@@ -25,21 +27,24 @@ export interface PlayerDetail {
 export interface LeagueSummary {
   league_id: number
   name: string
-  is_sample: boolean
+  is_sample?: boolean
   num_teams: number
   scoring_type: 'points' | 'categories_h2h' | 'roto'
   matchup_format: 'each_category' | 'most_categories'
   source?: LeagueSource | null
+  lock_in?: boolean
+  teams?: { team_id: number; name: string }[]
 }
 
 /** Where a synced league comes from (never includes the stored cookies). */
 export interface LeagueSource {
-  platform: 'espn'; league_id: string; year: number; synced_at: string; private: boolean
+  platform: 'espn' | 'sleeper'; league_id: string; year: number | null; synced_at: string; private: boolean
   unsupported: string[]; notes: string[]; unmapped_players: number; my_team_id: number | null
   current_period?: number | null
   acquisition?: { limit: number | null; per: 'day' | 'matchup'; scales_with_days?: boolean; matchup_limits?: Record<string, number | null>; season_limit: number | null; type: string | null; waiver_hours: number | null; budget: number | null } | null
-  trade?: { deadline: string | null; veto_votes: number | null } | null
+  trade?: { deadline: string | null; veto_votes?: number | null; deadline_week?: number | null } | null
   rules?: {
+    lock_in?: boolean // Sleeper lock-in: one locked game per player counts each week
     lineup_lock: string | null; roster_lock: string | null; bench_unlimited: boolean | null; move_limit: number | null
     position_limits: Record<string, number>; games_limits: Record<string, unknown>; playoff_seeding_rule: string | null
     playoff_reseed: boolean | null; divisions: string[]; trade_max: number | null; public: boolean | null
@@ -55,10 +60,16 @@ export interface ActivityItem {
 }
 export const fetchActivity = (league: number, kind: 'all' | 'trades' | 'moves', signal?: AbortSignal) =>
   get<{ items: ActivityItem[] }>(`/api/leagues/${league}/activity?kind=${kind}`, signal)
-export interface ImportResult { league_id: number; name: string; created: boolean; teams: number; my_team_id: number | null; unsupported: string[]; notes: string[]; unmapped_players: number }
+export interface ImportResult { league_id: number; name: string; created: boolean; teams: number; my_team_id: number | null; unsupported: string[]; notes: string[]; unmapped_players: number; lock_in?: boolean }
+export interface SleeperLeagueChoice { league_id: string; name: string | null; teams: number | null; status: string | null; lock_in: boolean }
+export const sleeperLookup = (username: string) =>
+  post<{ username: string; leagues: SleeperLeagueChoice[] }>('/api/leagues/import/sleeper/lookup', { username })
+export const importSleeperLeague = (league: string, username?: string) =>
+  post<ImportResult>('/api/leagues/import/sleeper', { league, username: username || null })
 export const importEspnLeague = (league: string, espn_s2?: string, swid?: string) =>
   post<ImportResult>('/api/leagues/import/espn', { league, espn_s2: espn_s2 || null, swid: swid || null })
 export const resyncLeague = (leagueId: number) => post<ImportResult>(`/api/leagues/${leagueId}/sync`, {})
+export const deleteLeague = (leagueId: number) => send<{ deleted: number }>('DELETE', `/api/leagues/${leagueId}`)
 /** Server errors come back as {kind, message}; show the message. */
 export const errorMessage = (e: unknown) => {
   const m = (e as Error).message
@@ -66,6 +77,7 @@ export const errorMessage = (e: unknown) => {
 }
 
 export interface LeagueDetail extends LeagueSummary {
+  refreshing?: boolean // the server is re-syncing rosters from the platform right now
   settings: {
     categories: string[]
     points_weights: Record<string, number>
@@ -109,6 +121,8 @@ export interface PowerRankings {
 export interface WaiverRow {
   player_id: string; name: string; value: number; nba_team: string | null; injury_status: string
   games_this_week: number; starts_this_week: number; week_gain: number; ros_gain: number; score: number
+  /** The next game this week with its projected line (per-game projection × chance to play). */
+  next_game?: { date: string; p_play: number; stats: Record<string, number>; fpts: number | null; opp?: GameOpponent | null } | null
   drop: { player_id: string; name: string; value: number; games_this_week: number; injury_status: string }
   signals: {
     min_recent: number | null; min_season: number | null; fp_recent: number | null; fp_season: number | null
@@ -134,6 +148,25 @@ export const fetchWaivers = (league: number, team: number, sq: string, signal?: 
 
 export interface Odds { team_id: number; name: string; exp_cat_wins: number; p_win: number; cat_probs: Record<string, number> }
 
+/** One day of a team's week (D70): each player's projected line = per-game projection × chance to play. */
+/** Who a player faces in one game, and how much that matchup moves his projection (D72). */
+export interface GameOpponent { team: string; home: boolean; change: number }
+export interface DailyDay {
+  date: string
+  players: { player_id: string; name: string; nba_team: string | null; slot: string | null; p_play: number; injury_status: string
+    stats: Record<string, number>; fpts: number | null; opp?: GameOpponent | null }[]
+  totals: Record<string, number>
+  fpts: number | null
+}
+
+/** A lock-in week, player by player (D75). `value` = expected locked score; `lock_at` = lock after the next game if
+ * it scores at least this (null: it's the last game, which counts as is). */
+export interface LockInRow {
+  player_id: string; name: string; nba_team: string | null; injury_status: string
+  value: number; sd: number; slot: string | null; current: number | null; lock_now: boolean | null; locked: boolean; games_left: number
+  next: { date: string; fpts: number; p_play: number; lock_at: number | null; opp?: GameOpponent | null } | null
+}
+
 export interface TeamStrength {
   data_as_of: string
   scoring_type: LeagueSummary['scoring_type']
@@ -145,11 +178,31 @@ export interface TeamStrength {
   opponent: Odds | null
   vs_all: Odds[]
   lineup: { day: string | null; slots: Record<string, string>; expected_starts: Record<string, number> }
+  daily?: { me: DailyDay[]; opp: DailyDay[] | null; so_far: { me: Record<string, number> | null; opp: Record<string, number> | null } }
+  lockin?: { me: LockInRow[]; opp: LockInRow[] | null; so_far: { me: Record<string, number> | null; opp: Record<string, number> | null } } | null
   season: { record: Record3 | null; all_play: Record3 | null; playoff_pct: number | null; exp_seed: number | null; power_rank: number | null }
 }
 
+const RETRY_DELAYS = [1500, 4000] // D74: a server error or dropped connection (e.g. the API restarting) is retried twice
+
+function wait(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const t = setTimeout(resolve, ms)
+    signal?.addEventListener('abort', () => { clearTimeout(t); reject(new DOMException('Aborted', 'AbortError')) }, { once: true })
+  })
+}
+
 async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const r = await fetch(path, { signal })
+  let r: Response | null = null
+  for (let i = 0; ; i++) {
+    try {
+      r = await fetch(path, { signal })
+      if (r.status < 500 || i >= RETRY_DELAYS.length) break
+    } catch (e) {
+      if ((e as Error).name === 'AbortError' || i >= RETRY_DELAYS.length) throw e
+    }
+    await wait(RETRY_DELAYS[i], signal)
+  }
   if (!r.ok) {
     let detail = ''
     try {
@@ -162,7 +215,10 @@ async function get<T>(path: string, signal?: AbortSignal): Promise<T> {
   return r.json() as Promise<T>
 }
 
-export function rankingsUrl(format: Format, league: LeagueConfig, source: ValueSource, mode: Mode): string {
+/** With `leagueId` (a synced league) players are valued under that league's own settings and platform positions;
+ * otherwise under the League-page scoring. */
+export function rankingsUrl(format: Format, league: LeagueConfig, source: ValueSource, mode: Mode, leagueId: number | null = null): string {
+  if (leagueId != null) return `/api/rankings?${new URLSearchParams({ format, source, mode, league_id: String(leagueId) })}`
   const q = new URLSearchParams({ format, source, scoring: league.scoring, mode, cats: league.cats.join(',') })
   // Weights always go along: points leagues score by them, and cats leagues still show FP/G.
   q.set('weights', JSON.stringify(Object.fromEntries(PTS_STATS.map((k) => [k, league.weights[k]]))))
@@ -238,8 +294,11 @@ export interface TradeRecord {
 
 export interface NotificationRow { id: number; kind: string; message: string; trade_id: number | null; created_at: string; read: boolean }
 
+// Every write carries this header. Other sites can't add it (no CORS), so they can't post here in a visitor's name.
+const CLIENT = { 'X-FH-Client': 'web' }
+
 async function post<T>(path: string, body: unknown, signal?: AbortSignal): Promise<T> {
-  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body), signal })
+  const r = await fetch(path, { method: 'POST', headers: { 'Content-Type': 'application/json', ...CLIENT }, body: JSON.stringify(body), signal })
   if (!r.ok) {
     let detail = ''
     try {
@@ -260,14 +319,6 @@ export const balanceTrade = (league_id: number, items: TradeItemIn[], scoring: R
   post<{ scale: number; gap: number | null; suggestions: BalanceSuggestion[] }>('/api/trades/balance', { league_id, items, scoring, hypothetical }, signal)
 export const fetchSuggestions = (league: number, team: number, sq: string, signal?: AbortSignal) =>
   get<{ unit: string; suggestions: Suggestion[] }>(`/api/leagues/${league}/teams/${team}/trade-suggestions?${sq}`, signal)
-export const proposeTrade = (league_id: number, proposer_team_id: number, items: TradeItemIn[], scoring: ReturnType<typeof scoringBody>, message?: string) =>
-  post<TradeRecord>('/api/trades', { league_id, proposer_team_id, items, message, scoring })
-export const tradeAction = (trade_id: number, action: 'accept' | 'reject' | 'cancel' | 'veto' | 'approve' | 'vote', actor_team_id: number, extra: { reason?: string; vote?: 'veto' | 'approve' } = {}) =>
-  post<TradeRecord>(`/api/trades/${trade_id}/${action}`, { actor_team_id, ...extra })
-export const fetchTrades = (league: number, team: number, signal?: AbortSignal) =>
-  get<TradeRecord[]>(`/api/leagues/${league}/trades?team_id=${team}`, signal)
-export const fetchNotifications = (league: number, team: number, signal?: AbortSignal) =>
-  get<NotificationRow[]>(`/api/leagues/${league}/notifications?team_id=${team}`, signal)
 
 // ---------------------------------------------------------------- live & health (Phase 5)
 
@@ -297,10 +348,10 @@ export const fetchHealth = (signal?: AbortSignal) => get<Health>('/api/admin/ing
 export interface ScoringConfig { scoring: 'cats' | 'points'; cats: string[]; weights: Record<string, number> }
 export interface SavedConfig { id: number; name: string; config: ScoringConfig; updated_at: string }
 
-async function send<T>(method: 'POST' | 'DELETE', path: string, body?: unknown): Promise<T> {
+async function send<T>(method: 'POST' | 'PUT' | 'DELETE', path: string, body?: unknown): Promise<T> {
   const r = await fetch(path, {
     method, credentials: 'same-origin',
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: body ? { 'Content-Type': 'application/json', ...CLIENT } : CLIENT,
     body: body ? JSON.stringify(body) : undefined,
   })
   if (!r.ok) {
@@ -320,6 +371,9 @@ export const fetchSavedConfigs = (signal?: AbortSignal) =>
   get<{ configs: SavedConfig[]; active_id: number | null }>('/api/me/scoring-configs', signal)
 export const saveConfig = (name: string, config: ScoringConfig) => send<SavedConfig>('POST', '/api/me/scoring-configs', { name, config })
 export const activateConfig = (id: number) => send<SavedConfig>('POST', `/api/me/scoring-configs/${id}/activate`)
+export interface Prefs { league_id: number | null; my_teams: Record<string, number> }
+export const fetchPrefs = (signal?: AbortSignal) => get<Prefs>('/api/me/prefs', signal)
+export const savePrefs = (p: Partial<Prefs>) => send<Prefs>('PUT', '/api/me/prefs', p)
 export const deleteConfig = (id: number) => send<{ deleted: number }>('DELETE', `/api/me/scoring-configs/${id}`)
 
 
@@ -356,8 +410,10 @@ export interface ValueBreakdown {
 }
 export interface Scale { score: number; pool_low: number; pool_high: number; scaled: number; final: number; age_mult?: number; youth_bonus?: number; dynasty_score?: number; dynasty_low?: number; dynasty_high?: number }
 
-export function breakdownUrl(id: string, format: Format, league: LeagueConfig, source: ValueSource, mode: Mode): string {
-  return `/api/players/${encodeURIComponent(id)}/value-breakdown?${new URLSearchParams({ format, source, mode })}&${scoringQuery(league)}`
+export function breakdownUrl(id: string, format: Format, league: LeagueConfig, source: ValueSource, mode: Mode, leagueId: number | null = null): string {
+  const q = new URLSearchParams({ format, source, mode })
+  if (leagueId != null) q.set('league_id', String(leagueId))
+  return `/api/players/${encodeURIComponent(id)}/value-breakdown?${q}&${scoringQuery(league)}`
 }
 export const fetchBreakdown = (url: string, signal?: AbortSignal) => get<ValueBreakdown>(url, signal)
 
@@ -381,7 +437,7 @@ export interface MoversResponse {
 }
 /** Risers and fallers under the same settings as the rankings, over `weeks` weeks. */
 export function moversUrl(format: Format, league: LeagueConfig, source: ValueSource, mode: Mode, weeks: number, limit: number, leagueId: number | null): string {
-  const base = rankingsUrl(format, league, source, mode).replace('/api/rankings?', '')
+  const base = rankingsUrl(format, league, source, mode).replace('/api/rankings?', '') // league_id below: a real league's own settings
   const q = new URLSearchParams(base)
   q.set('weeks', String(weeks))
   q.set('limit', String(limit))
@@ -407,6 +463,27 @@ export const fetchStatusFlags = (status: 'pending' | 'confirmed' | 'dismissed' |
   get<StatusFlag[]>(`/api/admin/status-flags?status=${status}`, signal)
 export const actOnStatusFlag = (id: number, action: 'confirm' | 'dismiss') =>
   post<{ id: number; status: string; override: string | null }>(`/api/admin/status-flags/${id}/${action}`, {})
+
+export const fetchMeta = (signal?: AbortSignal) => get<{ season: string; data_as_of: string; run_id: number }>('/api/meta', signal)
+
+// ---------------------------------------------------------------- news agent (D68)
+
+export interface NewsAdjustment {
+  id: number; player_id: string; name: string; team: string | null
+  kind: 'injury' | 'return' | 'minutes_limit' | 'trade' | 'signing' | 'waived' | 'suspension' | 'season_over' | 'retired' | 'role'
+  status: string | null; expected_return: string | null; minutes_cap: number | null; new_team: string | null
+  confidence: 'high' | 'medium' | 'low'; summary: string; headline: string; url: string | null; source: string
+  published_at: string | null; state: 'active' | 'pending' | 'reverted' | 'expired' | 'superseded' | 'noted'; expires_at: string | null
+}
+export interface NewsAgentState {
+  adjustments: NewsAdjustment[]; items_read: number
+  last_run: { at: string; status: string; items: number; message: string | null } | null
+}
+export const fetchNewsAdjustments = (state: 'open' | 'all' = 'open', signal?: AbortSignal) =>
+  get<NewsAgentState>(`/api/admin/news-adjustments?state=${state}`, signal)
+export const actOnNewsAdjustment = (id: number, action: 'confirm' | 'revert') =>
+  post<{ id: number; state: string }>(`/api/admin/news-adjustments/${id}/${action}`, {})
+export const runNewsAgent = () => post<Record<string, number>>('/api/admin/news-agent/run', {})
 
 // ---------------------------------------------------------------- admin (D64)
 

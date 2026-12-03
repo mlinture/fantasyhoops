@@ -19,9 +19,12 @@ def test_waiver_report(db_url):
             assert x["player_id"] not in roster and x["drop"]["player_id"] in roster
         hot = next((x for x in rows if x["player_id"] == str(trending)), None)
         if hot:
-            assert any("Being added across leagues" in why for why in hot["reasons"])
+            assert any("Trending up" in why for why in hot["reasons"])
         for d in r["drops"]:
             assert d["player_id"] in roster and d["why"]
+        # One free agent per drop, and one drop per free agent (D71).
+        assert len({d["player_id"] for d in r["drops"]}) == len(r["drops"])
+        assert len({d["replace_with"] for d in r["drops"]}) == len(r["drops"])
         # Pickups are ordered by score, streamers by this week's gain.
         assert [x["score"] for x in r["pickups"]] == sorted((x["score"] for x in r["pickups"]), reverse=True)
         assert [x["week_gain"] for x in r["streamers"]] == sorted((x["week_gain"] for x in r["streamers"]), reverse=True)

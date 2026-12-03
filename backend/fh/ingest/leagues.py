@@ -15,16 +15,12 @@ from ..db import (
     FantasyTeam, GameLog, League, Matchup, NbaGame, Player, PlayerProjection, PlayerVariance, ProjectionRun, RosterEntry,
     TeamStrength,
 )
+from ..engine.bonuses import game_events
 from ..engine.league import LeagueSettings, Week, round_robin, season_weeks
 from ..engine.model import LeagueModel, PlayerModel, actual_totals, league_strength, scores_from_totals
 from ..engine.team_strength import COUNTING, all_play, compare
 from ..engine.valuation import value_players
 from .recompute import value_inputs
-
-SAMPLE_TEAM_NAMES = [
-    "Glass Cleaners", "Splash Bros Ltd", "Your Team", "Paint Protectors", "Fast Break Fund", "Pick & Roll Club",
-    "Bench Mob", "Triple Double Trouble", "Corner Three Co", "Zone Defense", "And-One Academy", "Full Court Press",
-]
 
 # Box-score columns → the stat keys the team model uses
 LOG_TO_STAT = {"pts": "pts", "reb": "reb", "ast": "ast", "stl": "stl", "blk": "blk", "fg3m": "fg3m", "tov": "tov",
@@ -68,6 +64,11 @@ def league_calendar(s: Session, league: League) -> tuple[list[Week], dict[date, 
     return weeks, playing
 
 
+def league_positions(league: League) -> dict[int, list[str]]:
+    """A synced league's own position eligibility (its platform's), when the platform gives one (Sleeper)."""
+    return {int(k): list(v) for k, v in ((league.external or {}).get("positions") or {}).items() if v}
+
+
 def calendar(s: Session, season: str) -> tuple[list[Week], dict[date, set[str]]]:
     games = list(s.scalars(select(NbaGame).where(NbaGame.season == season, NbaGame.status != "postponed")))
     if not games:
@@ -81,13 +82,97 @@ def calendar(s: Session, season: str) -> tuple[list[Week], dict[date, set[str]]]
     return season_weeks(min(g.game_date for g in games), max(g.game_date for g in games)), dict(playing)
 
 
+def opponents_by_day(s: Session, season: str) -> dict[date, dict[str, tuple[str, bool]]]:
+    """Day -> NBA team -> (opponent, home?) from the schedule (D72)."""
+    out: dict[date, dict[str, tuple[str, bool]]] = defaultdict(dict)
+    for g in s.scalars(select(NbaGame).where(NbaGame.season == season, NbaGame.status != "postponed")):
+        out[g.game_date][g.home_team_id] = (g.away_team_id, True)
+        out[g.game_date][g.away_team_id] = (g.home_team_id, False)
+    return dict(out)
+
+
+def note_game_status(s: Session, player_ids: list[int]) -> dict[int, tuple[date, str]]:
+    """Each player's latest injury note, read for a named game and its status (D73)."""
+    from zoneinfo import ZoneInfo
+    from ..db import InjuryReport
+    from .injury_notes import game_status
+    if not player_ids:
+        return {}
+    latest: dict[int, InjuryReport] = {}
+    for r in s.scalars(select(InjuryReport).where(InjuryReport.player_id.in_(player_ids)).order_by(InjuryReport.report_time)):
+        latest[r.player_id] = r
+    et = ZoneInfo("America/New_York")
+    out = {}
+    for pid, r in latest.items():
+        t = r.report_time if r.report_time.tzinfo else r.report_time.replace(tzinfo=ZoneInfo("UTC"))
+        gs = game_status(r.description, t.astimezone(et).date())
+        if gs:
+            out[pid] = gs
+    return out
+
+
+_MATCHUP_CACHE: dict[tuple[str, date, int], Any] = {}
+
+
+def matchup_table(s: Session, season: str, as_of: date):
+    """Pace and defense tables from this season's finished games before `as_of` (D72), cached until new games land."""
+    from ..engine.matchup import Line, build_table, group_of
+    from ..db import GameLog, Player
+    n = s.scalar(select(func.count()).select_from(GameLog).join(NbaGame, NbaGame.game_id == GameLog.game_id)
+                 .where(NbaGame.season == season, NbaGame.game_date < as_of, GameLog.is_final.is_(True))) or 0
+    key = (season, as_of, int(n))
+    if key in _MATCHUP_CACHE:
+        return _MATCHUP_CACHE[key]
+    rows = s.execute(select(GameLog, Player.positions).join(NbaGame, NbaGame.game_id == GameLog.game_id)
+                     .join(Player, Player.player_id == GameLog.player_id)
+                     .where(NbaGame.season == season, NbaGame.game_date < as_of, GameLog.is_final.is_(True),
+                            GameLog.minutes > 0, GameLog.team_id.is_not(None))).all()
+    lines = [Line(gl.game_id, gl.team_id, gl.minutes,
+                  {k: float(getattr(gl, k) or 0) for k in ("pts", "reb", "ast", "stl", "blk", "fg3m", "tov", "fga", "fta", "oreb")},
+                  group_of(pos)) for gl, pos in rows]
+    t = build_table(lines)
+    _MATCHUP_CACHE.clear()  # keep one
+    _MATCHUP_CACHE[key] = t
+    return t
+
+
 def daily_logs(s: Session, player_ids: set[int], start: date, end: date) -> dict[tuple[int, date], dict[str, float]]:
     if start > end or not player_ids:
         return {}
     q = (select(GameLog, NbaGame.game_date).join(NbaGame, NbaGame.game_id == GameLog.game_id)
          .where(GameLog.player_id.in_(player_ids), NbaGame.game_date >= start, NbaGame.game_date <= end, GameLog.is_final.is_(True)))
-    return {(gl.player_id, d): {LOG_TO_STAT[k]: float(getattr(gl, k)) for k in LOG_TO_STAT} | {"min": gl.minutes}
-            for gl, d in s.execute(q)}
+    out = {}
+    for gl, d in s.execute(q):
+        line = {LOG_TO_STAT[k]: float(getattr(gl, k)) for k in LOG_TO_STAT}
+        out[(gl.player_id, d)] = line | game_events(line) | {"min": gl.minutes}  # bonus events too (D75)
+    return out
+
+
+def fp_spreads(s: Session, season: str, weights: dict[str, float], as_of: date, cfg: dict[str, Any]) -> dict[int, float]:
+    """Lock-in leagues (D75): each player's game-to-game fantasy-point spread under the league's scoring, from his
+    last `recent_games` games, blended with the typical spread (fallback_cv × his mean) worth `sd_prior_games`."""
+    import math
+    from ..engine.valuation import PROJ_KEY
+    lc = cfg.get("lockin") or {}
+    n_recent, k, cv = int(lc.get("recent_games", 30)), float(lc.get("sd_prior_games", 10)), float(lc.get("fallback_cv", 0.35))
+    q = (select(GameLog, NbaGame.game_date).join(NbaGame, NbaGame.game_id == GameLog.game_id)
+         .where(NbaGame.season == season, NbaGame.game_date < as_of, GameLog.is_final.is_(True), GameLog.minutes > 0)
+         .order_by(NbaGame.game_date))
+    games: dict[int, list[float]] = defaultdict(list)
+    for gl, _ in s.execute(q):
+        line = {LOG_TO_STAT[c]: float(getattr(gl, c)) for c in LOG_TO_STAT}
+        line |= game_events(line)
+        games[gl.player_id].append(sum(line.get(PROJ_KEY.get(c, c), 0.0) * w for c, w in weights.items()))
+    out = {}
+    for pid, xs in games.items():
+        xs = xs[-n_recent:]
+        n = len(xs)
+        if n < 2:
+            continue
+        mu = sum(xs) / n
+        own = sum((x - mu) ** 2 for x in xs) / (n - 1)
+        out[pid] = math.sqrt(((n - 1) * own + k * (cv * max(mu, 0.0)) ** 2) / (n - 1 + k))
+    return out
 
 
 # ---------------------------------------------------------------- creating leagues & rosters
@@ -142,40 +227,17 @@ def drop_player(s: Session, team: FantasyTeam, player_id: int) -> None:
     s.flush()
 
 
-def create_sample_league(s: Session) -> League:
-    """Replace the sample league: a 12-team snake draft by the league's own values, rosters treated as held since
-    opening night so completed weeks can be scored from real box scores (DECISIONS D16)."""
-    for old in s.scalars(select(League).where(League.is_sample.is_(True))):
-        delete_league(s, old)
-    settings = default_settings()
-    run = latest_run(s)
-    valued, _ = value_players(value_inputs(s, run.run_id, run.as_of_date), settings.valuation_settings(), load_config())
-    order = [v.player_id for v in sorted(valued, key=lambda v: v.rank_per_game)]
-    n, rounds = settings.num_teams, settings.roster_size
-    rosters: list[list[int]] = [[] for _ in range(n)]
-    pick = 0
-    for rnd in range(rounds):
-        for t in (range(n) if rnd % 2 == 0 else range(n - 1, -1, -1)):
-            rosters[t].append(order[pick])
-            pick += 1
-    return create_league(s, "Sample League", settings, SAMPLE_TEAM_NAMES[:n], rosters, is_sample=True)
-
-
 def delete_league(s: Session, league: League) -> None:
-    from ..db import Trade, TradeAuditLog, TradeItem, TradeVote, Notification
+    """Remove a league and everything stored with it (teams, rosters, results, trades, stored platform cookies)."""
+
+    from ..db import (FantasyTeam, LeagueTransaction, Matchup, Notification, RosterEntry, TeamStrength, Trade, TradeAuditLog,
+                      TradeItem, TradeVote)
     lid = league.league_id
-    trade_ids = list(s.scalars(select(Trade.trade_id).where(Trade.league_id == lid)))
-    if trade_ids:
-        for model in (TradeItem, TradeAuditLog, TradeVote):
-            s.execute(delete(model).where(model.trade_id.in_(trade_ids)))
-        s.execute(delete(Trade).where(Trade.trade_id.in_(trade_ids)))
-    s.execute(delete(Notification).where(Notification.league_id == lid))
-    team_ids = list(s.scalars(select(FantasyTeam.fantasy_team_id).where(FantasyTeam.league_id == lid)))
-    s.execute(delete(TeamStrength).where(TeamStrength.league_id == lid))
-    s.execute(delete(Matchup).where(Matchup.league_id == lid))
-    s.execute(delete(RosterEntry).where(RosterEntry.league_id == lid))
-    if team_ids:
-        s.execute(delete(FantasyTeam).where(FantasyTeam.fantasy_team_id.in_(team_ids)))
+    trade_ids = select(Trade.trade_id).where(Trade.league_id == lid)
+    for model in (TradeItem, TradeAuditLog, TradeVote):
+        s.execute(delete(model).where(model.trade_id.in_(trade_ids)))
+    for model in (Notification, Trade, TeamStrength, LeagueTransaction, Matchup, RosterEntry, FantasyTeam):
+        s.execute(delete(model).where(model.league_id == lid))
     s.delete(league)
     s.flush()
 
@@ -203,13 +265,14 @@ def load_model(s: Session, league: League, today: date, run: ProjectionRun | Non
     rostered = {p for r in list(rosters.values()) + list(ir.values()) for p in r}
     wanted = set(projections) | rostered
     people = {p.player_id: p for p in s.scalars(select(Player).where(Player.player_id.in_(wanted)))}
+    league_pos = league_positions(league)  # the platform's eligibility, not ours
     players: dict[int, PlayerModel] = {}
     for pid in wanted:
         p, pp, v = people.get(pid), projections.get(pid), vmap.get(pid)
         if p is None or (pp is None and pid not in rostered):
             continue
         players[pid] = PlayerModel(
-            player_id=pid, name=p.full_name, positions=p.eligible, nba_team=p.nba_team_id,
+            player_id=pid, name=p.full_name, positions=league_pos.get(pid) or p.eligible, nba_team=p.nba_team_id,
             lineup_value=v.value_per_game if v else floor, value=v.value if v else 12.0, z=v.z if v else {},
             per_game={k: pp.per_game.get(k, 0.0) for k in COUNTING} if pp else {k: 0.0 for k in COUNTING},
             sd=sds.get(pid, {}), availability_rate=pp.availability_rate if pp else 0.0,
@@ -217,6 +280,7 @@ def load_model(s: Session, league: League, today: date, run: ProjectionRun | Non
             expected_return=pp.expected_return if pp else None,
             value_ros=v.value_total_display if v else 12.0,
             games_share=games_share(v, pp),
+            near_factor=float(((pp.detail or {}).get("teammates") or {}).get("near_factor", 1.0)) if pp else 1.0,
             sentiment=v.explain.get("sentiment", {}).get("score", 0.0) if v else 0.0,
         )
 
@@ -232,6 +296,20 @@ def load_model(s: Session, league: League, today: date, run: ProjectionRun | Non
         points_for={t: 0.0 for t in team_ids}, completed_weeks=0, partial={}, cfg=cfg,
         acquisition=(league.external or {}).get("acquisition"),
     )
+    m.opponents = opponents_by_day(s, league.season)
+    for pid, gs in note_game_status(s, [pid for pid, p in m.players.items() if p.injury_status != "healthy"]).items():
+        m.players[pid].game_status = gs
+    m.matchup = matchup_table(s, league.season, run.as_of_date)
+    if settings.lock_in and settings.scoring_type == "points":  # D75
+        for pid, sd in fp_spreads(s, league.season, dict(settings.points_weights), run.as_of_date, cfg).items():
+            if pid in m.players:
+                m.players[pid].fp_sd = sd
+        cur_w = m.current_week
+        board = (league.external or {}).get("board") or {}
+        if cur_w and int(board.get("week") or 0) == cur_w.number:  # the platform's scores for this week, synced
+            m.board = {int(k): float(v) for k, v in (board.get("scores") or {}).items()}
+            m.board_locked = {int(k) for k in board.get("locked") or []}
+            m.board_teams = {int(k): float(v) for k, v in (board.get("team_points") or {}).items()}
     if finalize:
         finalize_weeks(s, league, m)
     fill_results(s, league, m)

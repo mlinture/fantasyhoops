@@ -18,6 +18,7 @@ from sqlalchemy.orm import Session
 from ..db import SavedScoringConfig, VisitorPrefs
 from ..engine.valuation import ALL_CATS, PTS_STATS
 from .main import db, iso
+from .security import public, valid_visitor
 
 router = APIRouter(prefix="/api/me", tags=["me"])
 
@@ -27,19 +28,17 @@ MAX_CONFIGS = 25
 
 
 def visitor_id(request: Request, response: Response) -> str:
-    vid = request.cookies.get(COOKIE)
-    if not vid or len(vid) > 64 or not vid.replace("-", "").replace("_", "").isalnum():
-        vid = secrets.token_urlsafe(24)
+    vid = valid_visitor(request.cookies.get(COOKIE)) or secrets.token_urlsafe(24)
     # Re-set on every call so the cookie's lifetime rolls forward while it's being used.
     response.set_cookie(COOKIE, vid, max_age=MAX_AGE, httponly=True, samesite="lax", path="/",
-                        secure=request.url.scheme == "https")
+                        secure=public() or request.url.scheme == "https")
     return vid
 
 
 class ScoringConfig(BaseModel):
     scoring: Literal["cats", "points"]
-    cats: list[str] = Field(default_factory=list)
-    weights: dict[str, float] = Field(default_factory=dict)
+    cats: list[str] = Field(default_factory=list, max_length=30)
+    weights: dict[str, float] = Field(default_factory=dict, max_length=40)
 
 
 class SaveBody(BaseModel):
@@ -119,3 +118,29 @@ def delete_config(config_id: int, vid: str = Depends(visitor_id), s: Session = D
         prefs.active_config_id = None
     s.delete(row)
     return {"deleted": config_id}
+
+
+class PrefsBody(BaseModel):
+    league_id: int | None = None
+    my_teams: dict[str, int] | None = Field(None, max_length=50)
+
+
+def _prefs(p: VisitorPrefs | None) -> dict[str, Any]:
+    return {"league_id": p.active_league_id if p else None, "my_teams": (p.my_teams or {}) if p else {}}
+
+
+@router.get("/prefs")
+def get_prefs(vid: str = Depends(visitor_id), s: Session = Depends(db)) -> dict[str, Any]:
+    """The league and teams this browser last picked, so a cleared browser (same cookie) comes back to them."""
+    return _prefs(s.get(VisitorPrefs, vid))
+
+
+@router.put("/prefs")
+def put_prefs(body: PrefsBody, vid: str = Depends(visitor_id), s: Session = Depends(db)) -> dict[str, Any]:
+    prefs = s.get(VisitorPrefs, vid) or VisitorPrefs(visitor_id=vid)
+    if body.league_id is not None:
+        prefs.active_league_id = body.league_id
+    if body.my_teams is not None:
+        prefs.my_teams = {str(k)[:12]: int(v) for k, v in list(body.my_teams.items())[:50]}
+    s.merge(prefs)
+    return _prefs(prefs)

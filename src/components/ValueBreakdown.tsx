@@ -11,8 +11,8 @@ const sgn = (x: number, d = 2) => `${x >= 0 ? '+' : '−'}${Math.abs(x).toFixed(
 
 /** Step-by-step: box scores → projection → per-game score → availability → 12–100 value, under your settings. */
 export default function ValueBreakdown({ playerId }: { playerId: string }) {
-  const { format, league, valueSource, mode } = useSettings()
-  const url = breakdownUrl(playerId, format, league, valueSource, mode)
+  const { format, league, valueSource, mode, scoringLeagueId } = useSettings()
+  const url = breakdownUrl(playerId, format, league, valueSource, mode, scoringLeagueId)
   const [state, setState] = useState<{ url: string; data: VB | null; error: string | null } | null>(null)
   useEffect(() => {
     const ctl = new AbortController()
@@ -58,16 +58,12 @@ function Steps({ b }: { b: VB }) {
         <p className="mt-2 text-xs text-muted">
           {b.inputs.blend.has_prior ? (
             <>
-              The projection blends this season with last season. This season counts more with more minutes played: after{' '}
-              {b.inputs.blend.season_minutes.toFixed(0)} minutes it's {pct(b.inputs.blend.weight_season.pts)} of the per-minute scoring rate
-              ({pct(b.inputs.blend.weight_season.reb)} for rebounds, {pct(b.inputs.blend.weight_season.stl)} for steals, which settle down slower),
-              and {pct(b.inputs.blend.weight_season.min)} for minutes.
+              This season gets {pct(b.inputs.blend.weight_season.pts)} of the weight vs. last season ({b.inputs.blend.season_minutes.toFixed(0)} minutes played).
             </>
           ) : (
-            <>No previous season to lean on, so this season is blended with a league-average rookie baseline instead.</>
+            <>No prior season, so it's blended with a typical rookie.</>
           )}{' '}
-          Then the last {b.inputs.blend.recent_games} games get {pct(b.inputs.blend.recent_weight)} of the say ({pct(b.inputs.blend.recent_weight_minutes)} for minutes, which follow role changes faster).
-          Projected stats = projected per-minute rates × projected minutes. These weights were tuned on last season's data (see BACKTEST.md).
+          The last {b.inputs.blend.recent_games} games get {pct(b.inputs.blend.recent_weight)} ({pct(b.inputs.blend.recent_weight_minutes)} for minutes).
         </p>
         <RoleSignals b={b} />
       </Step>
@@ -75,8 +71,7 @@ function Steps({ b }: { b: VB }) {
       <Step n={++n} title={points ? 'Fantasy points per game (your scoring)' : 'Category score per game'}>
         {points ? <PointsParts b={b} /> : <CatParts b={b} />}
         <p className="mt-2 text-xs text-muted">
-          Replacement level (the {b.score.pool_size + 1}th-best player, roughly the best one left on waivers):{' '}
-          <b className="text-ink">{f(b.score.replacement_per_game, 2)}</b>. That's{' '}
+          Waiver level: <b className="text-ink">{f(b.score.replacement_per_game, 2)}</b>, so{' '}
           <b className="text-ink">{sgn(b.score.per_game_score - b.score.replacement_per_game)}</b> above it per game.
         </p>
       </Step>
@@ -86,7 +81,7 @@ function Steps({ b }: { b: VB }) {
           <Availability b={b} total />
           <Formula>
             {f(b.score.per_game_score, 2)} per game × {f(b.total.expected_games)} games = <b>{f(b.total.total_score, 1)}</b>
-            {' '}(replacement level: {f(b.total.replacement_total, 1)}, so {sgn(b.total.vorp_total, 1)} above it)
+            {' '}({sgn(b.total.vorp_total, 1)} over waiver level)
           </Formula>
         </Step>
       ) : (
@@ -94,22 +89,22 @@ function Steps({ b }: { b: VB }) {
           <Availability b={b} total={false} />
           <Formula>
             {f(b.score.per_game_score, 2)} × {f(b.availability.multiplier, 3)} = <b>{f(b.availability.adjusted_score, 2)}</b>
-            {b.score.per_game_score < 0 && <span className="text-muted"> (below-average scores lose the same share: × (2 − {f(b.availability.multiplier, 3)}))</span>}
+            
           </Formula>
         </Step>
       )}
 
       <Step n={++n} title="Scaled to 12–100">
         <p className="text-sm text-muted">
-          Every ranked player's {total ? 'rest-of-season total' : 'adjusted score'} is stretched so the lowest is 12 and the best is 100.
+          Lowest ranked player = 12, best = 100.
         </p>
         <Formula>
           12 + 88 × ({f(scale.score, 2)} − {f(scale.pool_low, 2)}) ÷ ({f(scale.pool_high, 2)} − {f(scale.pool_low, 2)}) = <b>{f(scale.scaled, 1)}</b>
         </Formula>
-        {total && <p className="mt-1 text-xs text-faint">(Totals are measured from the lowest ranked player's total, {f(b.total.floor, 1)}, so they start at zero.)</p>}
+        
         {dyn && scale.age_mult != null && (
           <>
-            <p className="mt-2 text-sm text-muted">Dynasty: adjusted for age, then stretched to 12–100 again.</p>
+            <p className="mt-2 text-sm text-muted">Dynasty: adjusted for age.</p>
             <Formula>
               {f(scale.scaled, 1)} × age factor {f(scale.age_mult, 2)} + youth bonus {f(scale.youth_bonus, 1)} = {f(scale.dynasty_score, 1)} → rescaled to <b>{f(scale.final, 1)}</b>
             </Formula>
@@ -263,8 +258,7 @@ function CatParts({ b }: { b: VB }) {
   return (
     <>
       <p className="mb-2 text-xs text-muted">
-        Each category: how many standard deviations above (+) or below (−) the average of the top {b.score.pool_size} players.
-        FG% and FT% are weighted by attempts; fewer turnovers count as positive. The score is the sum.
+        Standard deviations above or below the top {b.score.pool_size} players, summed. FG% and FT% weighted by attempts.
       </p>
       <div className="num flex flex-wrap gap-1.5 text-sm">
         {parts.map((p) => (
@@ -285,24 +279,24 @@ function Availability({ b, total }: { b: VB; total: boolean }) {
   return (
     <div className="space-y-1 text-sm text-muted">
       <p>
-        Played <b className="text-ink">{pct(a.rate)}</b> of team games (this season and last, capped between 60% and 95%).
+        Plays <b className="text-ink">{pct(a.rate)}</b> of team games.
         {out && (ret
-          ? <> Out until about <b className="text-down">{ret}</b> (projected return): <b className="text-ink">{a.games_out}</b> games, {pct(a.missed_share)} of what's left.</>
-          : <> Out with no return date: assumed to miss the next few games.</>)}
+          ? <> Out until about <b className="text-down">{ret}</b> ({a.games_out} games).</>
+          : <> Out, no return date.</>)}
         {!out && a.injury_status !== 'healthy' && <> Listed {a.injury_status.replace('_', '-')} for the next game.</>}
       </p>
       {total ? (
         <p>
           {b.total.games_weight >= 1
-            ? <>Expected games = team games left {out ? 'after the return ' : ''}× share of games played = <b className="text-ink">{f(b.total.expected_games)}</b>.</>
+            ? <>Expected games: <b className="text-ink">{f(b.total.expected_games)}</b>.</>
             : b.total.games_weight <= 0
-              ? <>{b.settings.source_label} credits every remaining game not ruled out by injury: <b className="text-ink">{f(b.total.expected_games)}</b> games (missed-games history alone would say {f(b.total.projected_games)}).</>
-              : <>{b.settings.source_label} counts {pct(b.total.games_weight)} of the missed-games history: <b className="text-ink">{f(b.total.expected_games)}</b> games credited (full track record: {f(b.total.projected_games)}; Durability uses that).</>}
+              ? <>Games credited: <b className="text-ink">{f(b.total.expected_games)}</b> (history says {f(b.total.projected_games)}).</>
+              : <>Games credited: <b className="text-ink">{f(b.total.expected_games)}</b> (history says {f(b.total.projected_games)}).</>}
         </p>
       ) : (
         <p>
           {b.settings.source_label === 'Per-Game'
-            ? 'Per-Game values ignore missed games and injuries: the multiplier is 1.'
+            ? 'Per-Game ignores missed games.'
             : <>Multiplier = {a.source.base} + {a.source.slope} × min({pct(a.rate)} ÷ {pct(a.source.full_credit_rate)}, 1){out ? ', then reduced for the injury' : ''} = <b className="text-ink">{f(a.multiplier, 3)}</b>.</>}
         </p>
       )}

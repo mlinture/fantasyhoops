@@ -13,7 +13,7 @@ count. Anything the notes miss can be set by hand (availability override "season
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, timedelta
 
 CAREER = [
     r"\bretir(?:e|es|ed|ing|ement)\b",
@@ -79,3 +79,44 @@ def season_over_date(season: str) -> date:
     """A return date that means "not this season" (July 1 after it ends; the app already shows July returns as
     'season')."""
     return date(int(season[:4]) + 1, 7, 1)
+
+
+# ---------------------------------------------------------------- game-day status from the note (D73)
+# ESPN files most short injuries as "Day-To-Day" and keeps "Out" until a player is cleared, but the note usually says
+# what happens in a named game: "is questionable for Sunday's game", "has been ruled out for Friday's game". Checked
+# against games played Nov 23–28, 2026 (status at tip-off): Out 0 of 152 played (3 of 3 played when the note said
+# probable for that game); day-to-day with a note for that game: probable 7/8, questionable 5/7, ruled out 0/2.
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+_GAME_OUT = re.compile(r"\b(?:ruled out|(?:is|are|will be|remains?) out|won't play|will not play|won't be available|"
+                       r"will not be available|will miss|out for|sit(?:s|ting)? out|won't suit up|will not suit up)\b", re.I)
+_DOUBTFUL = re.compile(r"\bdoubtful\b", re.I)
+_QUESTIONABLE = re.compile(r"\bquestionable\b|\bgame-time decision\b", re.I)
+_PROBABLE = re.compile(r"\bprobable\b|\b(?:expected|cleared|set|slated) to (?:play|return|suit up)\b|\bwill (?:play|return)\b|"
+                       r"\bavailable\b", re.I)
+
+
+def game_status(note: str | None, noted_on: date) -> tuple[date, str] | None:
+    """The game the note talks about (the next date on/after `noted_on` with the weekday it names) and its status:
+    out | doubtful | questionable | probable. None when the note names no game day or no status for it."""
+    if not note:
+        return None
+    text = note.lower()
+    m = re.search(r"\b(" + "|".join(WEEKDAYS) + r")(?:'s|’s)? (?:game|contest|matchup|tilt|road game|home game)", text)
+    if not m:
+        return None
+    ahead = (WEEKDAYS.index(m.group(1)) - noted_on.weekday()) % 7
+    if ahead > 3:  # "Friday's game" in a note from Saturday is last night's game, not next week's
+        return None
+    when = noted_on + timedelta(days=ahead)
+    if _GAME_OUT.search(text):
+        st = "out"
+    elif _DOUBTFUL.search(text):
+        st = "doubtful"
+    elif _QUESTIONABLE.search(text):
+        st = "questionable"
+    elif _PROBABLE.search(text):
+        st = "probable"
+    else:
+        return None
+    return when, st

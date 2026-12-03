@@ -19,7 +19,8 @@ import numpy as np
 # Category keys match the frontend's (src/lib/league.ts).
 ALL_CATS = ("pts", "reb", "ast", "stl", "blk", "tpm", "fgp", "ftp", "tov", "ato", "fgm", "ftm")
 LOWER_IS_BETTER = ("tov",)
-PTS_STATS = ("pts", "reb", "ast", "stl", "blk", "tpm", "tov", "fgm", "fga", "ftm", "fta")
+PTS_STATS = ("pts", "reb", "ast", "stl", "blk", "tpm", "tov", "fgm", "fga", "ftm", "fta",
+             "dd", "td", "pts40", "pts50", "reb20", "ast15")  # the last six: bonus events per game (engine/bonuses.py)
 NINE_CAT = ("pts", "reb", "ast", "stl", "blk", "tpm", "fgp", "ftp", "tov")
 # Our projection keys for the frontend's stat names.
 PROJ_KEY = {"tpm": "fg3m"}
@@ -38,6 +39,7 @@ class ValuationSettings:
     num_teams: int | None = None  # None = config default
     roster_spots: int | None = None
     punt: tuple[str, ...] = ()  # categories to ignore (team-specific value, brief §5.4.6)
+    lock_in: bool = False  # points: one locked game per player per week counts (D75)
 
 
 @dataclass
@@ -173,8 +175,30 @@ def category_values(players: list[PlayerInput], cats: tuple[str, ...], pool_size
     return z, total, PoolStats(mean, sd, pool_fg, pool_ft, len(idx), it, converged)
 
 
+def lockin_weeks(players: list[PlayerInput], games: np.ndarray, cfg: dict[str, Any]) -> np.ndarray:
+    """Lock-in leagues (D75): a player's rest of season is worth (weeks he's around) × (a typical week's locked score
+    ÷ his per-game mean), not games × per game. More games in a week only add more chances at one good score, and a
+    missed game costs little when another follows."""
+    from .lockin import week_factor
+    lc = cfg.get("lockin") or {}
+    per_week = float(lc.get("games_per_week", 3.5))
+    cv, shrink = float(lc.get("fallback_cv", 0.35)), float(lc.get("sd_shrink", 0.5))
+    cache: dict[float, float] = {}
+    out = np.zeros(len(players))
+    for i, p in enumerate(players):
+        rate = p.availability_rate
+        possible = p.expected_games / rate if rate > 0 else p.expected_games
+        if possible <= 0:
+            continue
+        prob = round(min(max(games[i] / possible, 0.0), 1.0), 2)
+        if prob not in cache:
+            cache[prob] = week_factor(per_week, prob, cv, shrink)
+        out[i] = possible / per_week * cache[prob]
+    return out
+
+
 def fantasy_points(pg: dict[str, float], weights: dict[str, float]) -> float:
-    return sum(pg[PROJ_KEY.get(k, k)] * weights.get(k, 0.0) for k in PTS_STATS)
+    return sum(pg.get(PROJ_KEY.get(k, k), 0.0) * weights.get(k, 0.0) for k in PTS_STATS)
 
 
 # ---------------------------------------------------------------- display scale (original app)
@@ -278,6 +302,8 @@ def value_players(players: list[PlayerInput], settings: ValuationSettings, cfg: 
     src = vc["sources"].get(settings.source) or vc["sources"]["model"]
     games = np.array([source_games(p, src) for p in players])
     total = per_game * games
+    if settings.lock_in and settings.scoring == "points":
+        total = per_game * lockin_weeks(players, games, cfg)
 
     # Replacement level: the best player likely on waivers, i.e. player #N+1 (brief §5.5).
     def replacement(xs: np.ndarray) -> float:

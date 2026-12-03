@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { fetchMovers, moversUrl, type Mover, type MoversResponse } from '../lib/api'
 import { useData, useSettings } from '../lib/settings'
-import { VALUE_SOURCES } from '../lib/values'
 import { Avatar, Card, Change, InjuryTag, Segmented, SectionTitle } from '../components/ui'
 import { FormatControls } from './Rankings'
 
@@ -33,7 +32,7 @@ export default function Movers() {
   const [params, setParams] = useSearchParams()
   const weeks = Number(params.get('weeks')) || 4
   const [avail, setAvail] = useState<Avail>('all')
-  const { valueSource, mode, myTeamId } = useSettings()
+  const { myTeamId } = useSettings()
   const { leagueDetail } = useData()
   const { data, error, loading } = useMovers(weeks, 100)
   const teamName = useMemo(() => new Map((leagueDetail?.teams ?? []).map((t) => [t.team_id, t.abbrev || t.name])), [leagueDetail])
@@ -43,11 +42,10 @@ export default function Movers() {
   const risers = (data?.risers ?? []).filter(keep).slice(0, 15)
   const fallers = (data?.fallers ?? []).filter(keep).slice(0, 15)
   const available = data?.available_weeks ?? []
-  const sourceLabel = VALUE_SOURCES.find((s) => s.id === valueSource)?.label
 
   return (
     <div>
-      <SectionTitle sub={<>Biggest value changes {data?.since ? `since ${since(data.since)}` : ''} under your scoring · {mode === 'total' ? 'rest-of-season values' : `${sourceLabel} per-game values`} · players ranked inside the top {data?.pool ?? 200} then or now</>}>
+      <SectionTitle sub={<>Biggest value changes{data?.since ? ` since ${since(data.since)}` : ''}</>}>
         Risers &amp; Fallers
       </SectionTitle>
       <FormatControls />
@@ -73,12 +71,6 @@ export default function Movers() {
         <MoverList title="Fallers" items={fallers} teamName={teamName} myTeamId={myTeamId} empty={data ? 'No fallers match.' : 'Loading…'} />
       </div>
 
-      <p className="mt-5 text-xs text-faint">
-        “Then” is the model's projection made with only the games played before {since(data?.since) || 'the start of the window'}, valued
-        under today's settings, so a move is the model changing its mind about the player, not a change in scoring. Reasons come
-        from comparing the two projections (minutes, the stats that moved the value, injury status, expected games) and from what
-        actually happened in the window.
-      </p>
     </div>
   )
 }

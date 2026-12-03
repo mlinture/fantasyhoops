@@ -62,22 +62,22 @@ def _reasons(st, mode, v_now, v_then, pp_now: PlayerProjection, pp_then: PlayerP
     s_then, s_now = pp_then.injury_status or "healthy", pp_now.injury_status or "healthy"
     if s_then != s_now:
         r.append({"kind": "injury", "good": s_now == "healthy" or (s_then == "out"),
-                  "text": f"Injury status: {s_then.replace('_', ' ')} → {s_now.replace('_', ' ')}"
-                          + (f" (out ~{pp_now.games_out} game{'s' if pp_now.games_out != 1 else ''})" if s_now == "out" and pp_now.games_out else "")})
+                  "text": ("Healthy again" if s_now == "healthy" else f"Now {s_now.replace('_', '-')}")
+                          + (f", ~{pp_now.games_out} game{'s' if pp_now.games_out != 1 else ''}" if s_now == "out" and pp_now.games_out else "")})
     m_then, m_now = pp_then.per_game.get("min", 0.0), pp_now.per_game.get("min", 0.0)
     if abs(m_now - m_then) >= 1.0:
-        r.append({"kind": "minutes", "good": m_now > m_then, "text": f"Projected minutes {m_then:.1f} → {m_now:.1f}"})
+        r.append({"kind": "minutes", "good": m_now > m_then, "text": f"Minutes {m_then:.1f} → {m_now:.1f}"})
     role = ((pp_now.detail or {}).get("minutes") or {})
     if role.get("ramp"):
         x = role["ramp"]
-        r.append({"kind": "role", "good": True, "text": f"Back from a {x['missed']}-game absence, minutes climbing ({x['last3']} over the last 3)"})
+        r.append({"kind": "role", "good": True, "text": f"Back after {x['missed']} games out, minutes rising ({x['last3']} last 3)"})
     if role.get("role"):
         x = role["role"]
         r.append({"kind": "role", "good": x["change"] == "promoted",
-                  "text": ("Moved into the starting lineup" if x["change"] == "promoted" else "Moved to the bench") + f": {x['starts_last5']} starts in the last 5"})
+                  "text": ("Now starting" if x["change"] == "promoted" else "Moved to the bench") + f" ({x['starts_last5']} of last 5 starts)"})
     u = (pp_now.detail or {}).get("usage") or {}
     if u.get("multiplier") and abs(u["multiplier"] - 1) >= 0.02 and u.get("recent") and u.get("season"):
-        r.append({"kind": "usage", "good": u["multiplier"] > 1, "text": f"Usage {u['season']}% season, {u['recent']}% last 5"})
+        r.append({"kind": "usage", "good": u["multiplier"] > 1, "text": f"Usage {u['season']}% → {u['recent']}% last 5"})
     if drivers:
         top = [d for d in drivers[:3] if (d["effect"] > 0) == (v_now.value >= v_then.value)] or drivers[:1]
         parts = []
@@ -86,10 +86,10 @@ def _reasons(st, mode, v_now, v_then, pp_now: PlayerProjection, pp_then: PlayerP
                 parts.append(f"{d['stat']} {d['from']} → {d['to']} ({'+' if d['effect'] >= 0 else '−'}{abs(d['effect']):.1f} FP)")
             else:
                 parts.append(f"{d['stat']} {'+' if d['effect'] >= 0 else '−'}{abs(d['effect']):.2f}")
-        r.append({"kind": "stats", "good": v_now.value_per_game >= v_then.value_per_game, "text": "Projection: " + ", ".join(parts)})
+        r.append({"kind": "stats", "good": v_now.value_per_game >= v_then.value_per_game, "text": ", ".join(parts)})
     if mode == "total" and abs(pp_now.expected_games - pp_then.expected_games) >= 3:
         r.append({"kind": "games", "good": pp_now.expected_games > pp_then.expected_games,
-                  "text": f"Expected games left {pp_then.expected_games:.0f} → {pp_now.expected_games:.0f}"})
+                  "text": f"Games left {pp_then.expected_games:.0f} → {pp_now.expected_games:.0f}"})
     key = "fpts" if st.scoring == "points" else "min"
     unit = "FP" if key == "fpts" else "min"
     if played:
@@ -98,10 +98,10 @@ def _reasons(st, mode, v_now, v_then, pp_now: PlayerProjection, pp_then: PlayerP
         # First games this season: judged against what he was projected for then.
         ref = before[key] if before else (v_then.fpts if key == "fpts" else pp_then.per_game.get("min", 0.0))
         r.append({"kind": "played", "good": b >= ref,
-                  "text": f"In the window: {games}, {b:.1f} {unit}/game"
-                          + (f" (before: {before[key]:.1f})" if before else " (first games this season)")})
+                  "text": f"{b:.1f} {unit}/game over {games}"
+                          + (f" (was {before[key]:.1f})" if before else " (season debut)")})
     elif before:
-        r.append({"kind": "played", "good": False, "text": "Hasn't played in the window"})
+        r.append({"kind": "played", "good": False, "text": "Hasn't played lately"})
     else:
         r.append({"kind": "played", "good": False, "text": "Hasn't played this season"})
     return r
@@ -115,7 +115,8 @@ def movers(
     limit: int = Query(15, ge=1, le=100), pool: int | None = Query(None, ge=20, le=600),
     league_id: int | None = None, s: Session = Depends(db),
 ) -> dict[str, Any]:
-    st = parse_settings(format, source, scoring, cats, weights, punt)
+    from .main import resolve_settings
+    st, _, pos, pos_tag = resolve_settings(s, league_id, format, source, scoring, cats, weights, punt)
     cfg = load_config()
     mc = cfg.get("movers", {})
     pool = pool or int(mc.get("pool_rank", 200))
@@ -128,8 +129,8 @@ def movers(
     weeks = min(available, key=lambda w: (abs(w - weeks), -w))
     base = next(c for c in checkpoints if (run.as_of_date - c.as_of_date).days == 7 * weeks)
 
-    now_v, _ = valued_for(s, run, st)
-    then_v, _ = valued_for(s, base, st)
+    now_v, _ = valued_for(s, run, st, pos, pos_tag)
+    then_v, _ = valued_for(s, base, st, pos, pos_tag)
     total = mode == "total"
     shown = (lambda v: v.value_total_display) if total else (lambda v: v.value)
     rank = (lambda v: v.rank_total) if total else (lambda v: v.rank_per_game)
@@ -148,7 +149,8 @@ def movers(
 
     owners: dict[int, int] = {}
     if league_id is not None:
-        if s.get(League, league_id) is None:
+        from .security import can_see
+        if not can_see(s.get(League, league_id)):
             raise HTTPException(404, "league not found")
         owners = {e.player_id: e.fantasy_team_id for e in s.scalars(select(RosterEntry).where(RosterEntry.league_id == league_id))}
     players = {p.player_id: p for p in s.scalars(select(Player).where(Player.player_id.in_(pick)))}
@@ -165,7 +167,7 @@ def movers(
         played, before = _line(in_window, w), _line(earlier, w)
         drivers = _stat_drivers(st, v, t, pp_now[pid].per_game, pp_then[pid].per_game)
         return {
-            "player": player_payload(players[pid], pp_now[pid], teams, s),
+            "player": player_payload(players[pid], pp_now[pid], teams, s, pos.get(pid)),
             "value": round(shown(v), 1), "value_then": round(shown(t), 1), "change": round(shown(v) - shown(t), 1),
             "rank": rank(v), "rank_then": rank(t),
             "fpts": round(v.fpts, 2), "fpts_then": round(t.fpts, 2),

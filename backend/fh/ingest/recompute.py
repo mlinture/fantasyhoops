@@ -113,6 +113,20 @@ def build_inputs(s: Session, as_of: date, current: bool, cfg: dict[str, Any]) ->
                 status[av.player_id] = mo or av.current_status
                 returns[av.player_id] = None if mo else av.expected_return
 
+    caps: dict[int, float] = {}
+    if current:  # news agent (D68): timelines, minutes limits and status news the feed doesn't have yet
+        from .news_agent import active_adjustments
+        from .injury_notes import season_over_date
+        manual = {av.player_id for av in s.scalars(select(PlayerAvailability).where(PlayerAvailability.manual_override.is_not(None)))}
+        for pid, adjs in active_adjustments(s).items():
+            for a in adjs:  # oldest first: the newest wins
+                if a.kind == "minutes_limit" and a.minutes_cap:
+                    caps[pid] = a.minutes_cap
+                elif a.kind in ("injury", "return", "suspension", "season_over", "retired") and pid not in manual and a.status:
+                    status[pid] = a.status
+                    returns[pid] = (season_over_date(season) if a.kind in ("season_over", "retired")
+                                    else a.expected_return if a.status == "out" else None)
+
     inputs = []
     for p in s.scalars(select(Player)):
         if p.player_id not in logs and p.player_id not in priors:
@@ -130,6 +144,7 @@ def build_inputs(s: Session, as_of: date, current: bool, cfg: dict[str, Any]) ->
             expected_return=returns.get(p.player_id),
             remaining_game_dates=sorted(remaining_dates.get(team, [])) if team else None,
             team_dates=team_dates.get(team) if team else None,
+            minutes_cap=caps.get(p.player_id),
         ))
     return inputs, baseline
 
@@ -143,13 +158,18 @@ def run_projections(s: Session, as_of: date, kind: str, trigger: str, cfg: dict[
     s.flush()
     vc = cfg["variance"]
     cv = pool_cv([inp.logs for inp in inputs], vc["min_games"])
+    projections = {inp.player_id: project(inp, baseline, cfg) for inp in inputs}
+    if kind == "current":  # injury and roster news only exist for today; history runs have none to react to
+        apply_teammates(s, inputs, projections, cfg)
+    from ..engine.bonuses import bonus_rates
     for inp in inputs:
-        pr = project(inp, baseline, cfg)
+        pr = projections[inp.player_id]
+        pr.per_game.update(bonus_rates([g.stats for g in inp.logs if g.minutes > 0], pr.per_game))  # D75
         s.add(PlayerProjection(run_id=run.run_id, player_id=pr.player_id, per_game=pr.per_game, expected_games=pr.expected_games,
                                rest_of_season=pr.rest_of_season, availability_rate=pr.availability_rate, p_plays=pr.p_plays,
                                injury_status=pr.injury_status, games_played=pr.games_played,
                                expected_return=pr.expected_return, games_out=pr.games_out, missed_share=pr.missed_share,
-                               detail={k: v for k, v in pr.detail.items() if k in ("minutes", "usage")}))
+                               detail={k: v for k, v in pr.detail.items() if k in ("minutes", "usage", "teammates")}))
         if kind == "current":  # variance feeds head-to-head odds, which only use the current run
             s.add(PlayerVariance(run_id=run.run_id, player_id=pr.player_id, sd=game_sd(inp.logs, pr.per_game, cv, vc["shrink_games"])))
     s.flush()
@@ -166,6 +186,12 @@ def value_inputs(s: Session, run_id: int, on: date) -> list[PlayerInput]:
     long_term = {} if on < eastern_today() - timedelta(days=1) else {
         av.player_id: ("career" if av.manual_override == "retired" else "season" if av.manual_override == "season" else av.long_term)
         for av in s.scalars(select(PlayerAvailability))}
+    if long_term:  # the news agent's retirements and season-ending news (D68), unless an admin set something
+        from .news_agent import active_adjustments
+        for pid, adjs in active_adjustments(s).items():
+            for a in adjs:
+                if a.kind in ("retired", "season_over") and not long_term.get(pid):
+                    long_term[pid] = "career" if a.kind == "retired" else "season"
     return [
         PlayerInput(player_id=pp.player_id, age=age_at(p.birthdate, on), positions=p.eligible, per_game=pp.per_game,
                     expected_games=pp.expected_games, availability_rate=pp.availability_rate, injury_status=pp.injury_status,
@@ -235,3 +261,116 @@ def incremental_recompute(s: Session, trigger: str, today: date | None = None) -
         leagues = recompute_all_leagues(s, today)
         run.rows = meta.get("ranked", 0)
         return {"run_id": run_id, "leagues": len(leagues)}
+
+
+# ---------------------------------------------------------------- teammate minutes (D67)
+
+def _near_presence(pr: Any, inp: ProjectionInput, acfg: dict[str, Any], days: int = 7) -> float | None:
+    """Expected share of the team's games in the next `days` the player plays."""
+    st = pr.injury_status
+    if st == "out":
+        rem = inp.remaining_game_dates or []
+        dates = [d for d in rem if d < rem[0] + timedelta(days=days)] if rem else []  # the team's next week of games
+        if not dates:
+            return 0.0
+        if inp.expected_return is None:
+            missed = int(acfg.get("out_default_games_missed", 5))
+            return max(0.0, (len(dates) - missed) / len(dates))
+        return sum(1 for d in dates if d >= inp.expected_return) / len(dates)
+    if st in ("doubtful", "questionable", "day_to_day"):
+        # The status is about the next game; over a week a short-term injury costs part of it.
+        return 1.0 - (1.0 - float(acfg[st])) * 0.7
+    return None  # healthy / probable: from his recent games with the team (apply_teammates)
+
+
+def _ros_presence(pr: Any, inp: ProjectionInput) -> float | None:
+    """Share of the team's remaining games he plays, counting only the known absence (not usual rest days)."""
+    if pr.injury_status == "out" and pr.missed_share is not None:
+        return max(0.0, 1.0 - pr.missed_share)
+    return None
+
+
+def _or(v: float | None, default: float) -> float:
+    return default if v is None else v
+
+
+def apply_teammates(s: Session, inputs: list[ProjectionInput], projections: dict[int, Any], cfg: dict[str, Any]) -> None:
+    """Move minutes between teammates for absences, returns and roster moves (engine.teammates), in place."""
+    from ..engine.teammates import Mate, teammate_minutes
+    from ..engine.projections import COUNTING_OUT
+    tc = cfg["projection"].get("teammates") or {}
+    if not tc.get("enabled"):
+        return
+    people = {p.player_id: p for p in s.scalars(select(Player))}
+    by_input = {i.player_id: i for i in inputs}
+    # Each team's last 5 game dates, and who played for it on each date.
+    played_on: dict[str, dict[date, set[int]]] = defaultdict(lambda: defaultdict(set))
+    for inp in inputs:
+        for g in inp.logs:
+            if g.team:
+                played_on[g.team][g.game_date].add(inp.player_id)
+    for team, dates in played_on.items():
+        last5 = sorted(dates)[-5:]
+        last10 = sorted(dates)[-10:]
+        members = {pid for d in dates.values() for pid in d}
+        mates: list[Mate] = []
+
+        def usual(pid: int) -> float:
+            """A healthy player's presence: how often he played in the team's last 10 games; back for the last 3 = a
+            regular again (a return from injury or a new arrival)."""
+            share = sum(1 for d in last10 if pid in dates[d]) / len(last10) if last10 else 0.9
+            return max(share, 0.9) if all(pid in dates[d] for d in last10[-3:]) else share
+
+        def presence(pid: int, pr: Any, inp: ProjectionInput) -> tuple[float, float]:
+            ros, near = _ros_presence(pr, inp), _near_presence(pr, inp, cfg["availability"])
+            u = usual(pid)
+            return (u if ros is None else min(u, ros) if pr.injury_status != "out" else ros,
+                    u if near is None else min(u, near) if pr.injury_status != "out" else near)
+        for pid in members:
+            inp, pr, pl = by_input.get(pid), projections.get(pid), people.get(pid)
+            if inp is None or pr is None or pl is None:
+                continue
+            on_team = pl.nba_team_id == team and pl.status == "active"
+            mine = [g.game_date for g in inp.logs if g.team == team]
+            if not on_team and not any(d in mine for d in last5):
+                continue  # left a while ago: already out of everyone's recent games
+            shares = {}
+            if on_team and mine:
+                for other in members:
+                    if other != pid:
+                        shares[other] = sum(1 for d in mine if other in dates.get(d, ())) / len(mine)
+            p_ros, p_near = presence(pid, pr, inp)
+            mates.append(Mate(
+                player_id=pid, name=pl.full_name, positions=pl.eligible, mpg=float(pr.per_game.get("min", 0.0)),
+                present_ros=p_ros, present_near=p_near,
+                status=pr.injury_status, recent=sum(1 for d in last5 if pid in dates[d]) >= int(tc.get("recent_games_present", 3)),
+                on_team=on_team, shares=shares, games=len(mine)))
+        # Players new to the team (no games with it yet) count as arrivals for the others.
+        for pid, pl in people.items():
+            if pl.nba_team_id == team and pl.status == "active" and pid not in members and pid in projections:
+                pr, inp = projections[pid], by_input.get(pid)
+                if inp is None or not inp.logs:
+                    continue  # no NBA games this season: nothing to take minutes from yet
+                mates.append(Mate(player_id=pid, name=pl.full_name, positions=pl.eligible, mpg=float(pr.per_game.get("min", 0.0)),
+                                  present_ros=_or(_ros_presence(pr, inp), 0.9),
+                                  present_near=_or(_near_presence(pr, inp, cfg["availability"]), 0.9), status=pr.injury_status,
+                                  recent=False, on_team=True, shares={}, games=0))
+        for pid, rec in teammate_minutes(mates, tc).items():
+            pr = projections[pid]
+            mpg = float(pr.per_game.get("min", 0.0))
+            if mpg <= 0:
+                continue
+            f_ros = (mpg + rec["ros"]) / mpg
+            for k in COUNTING_OUT:
+                if k in pr.per_game:
+                    pr.per_game[k] = round(pr.per_game[k] * f_ros, 4)
+                if k in pr.rest_of_season:
+                    pr.rest_of_season[k] = round(pr.rest_of_season[k] * f_ros, 2)
+            pr.per_game["min"] = round(mpg + rec["ros"], 4)
+            if "min" in pr.rest_of_season:
+                pr.rest_of_season["min"] = round(pr.rest_of_season["min"] * f_ros, 2)
+            pr.detail["teammates"] = {
+                "from": round(mpg, 1), "ros": rec["ros"], "near": rec["near"],
+                "near_factor": round((mpg + rec["near"]) / (mpg + rec["ros"]), 4) if mpg + rec["ros"] > 0 else 1.0,
+                "because": [{**b, "player_id": str(b["player_id"])} for b in rec["because"][:4]],
+            }

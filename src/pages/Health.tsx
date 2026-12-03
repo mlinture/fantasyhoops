@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react'
-import { actOnStatusFlag, adminLogin, adminLogout, fetchHealth, fetchStatusFlags, formatAsOf, type Health as HealthData, type StatusFlag } from '../lib/api'
+import { actOnNewsAdjustment, actOnStatusFlag, adminLogin, adminLogout, fetchHealth, fetchNewsAdjustments, fetchStatusFlags, formatAsOf, runNewsAgent, type Health as HealthData, type NewsAgentState, type StatusFlag } from '../lib/api'
 import { useAdmin } from '../lib/admin'
 import { Link } from 'react-router-dom'
 import { Card, SectionTitle } from '../components/ui'
@@ -66,6 +66,7 @@ function Health() {
         <Tile label="Player ID mapping" value={cov.coverage == null ? '—' : `${(cov.coverage * 100).toFixed(1)}%`} sub={`${cov.open_reviews} to review${cov.unmatched_history ? ` · ${cov.unmatched_history} old-season names with no current player` : ''}`} tone={(cov.coverage ?? 1) >= 0.98 ? 'ok' : 'warn'} />
         <Tile label="Source mismatches" value={String(h.reconciliation_diffs)} sub="logged by reconciliation" tone={h.reconciliation_diffs ? 'warn' : 'ok'} />
       </div>
+      <NewsAgent />
       <StatusFlags />
       <Card className="overflow-hidden">
         <h2 className="p-4 pb-2 font-display text-xl font-bold uppercase">Jobs</h2>
@@ -129,6 +130,83 @@ const KIND: Record<StatusFlag['kind'], { label: string; confirm: string | null }
 }
 
 /** Possible status changes found in ESPN news and Locked On takes (D62). Confirming applies the override. */
+const NEWS_KIND: Record<string, string> = {
+  injury: 'Injury', return: 'Return', minutes_limit: 'Minutes limit', trade: 'Trade', signing: 'Signing', waived: 'Waived',
+  suspension: 'Suspension', season_over: 'Season over', retired: 'Retired', role: 'Role',
+}
+
+function adjustmentLine(a: NewsAgentState['adjustments'][number]): string {
+  const parts: string[] = []
+  if (a.status) parts.push(a.status.replace('_', '-'))
+  if (a.expected_return) parts.push(`back ${a.expected_return}`)
+  if (a.minutes_cap) parts.push(`${a.minutes_cap} min cap`)
+  if (a.new_team) parts.push(`to ${a.new_team}`)
+  return parts.join(' · ')
+}
+
+function NewsAgent() {
+  const [data, setData] = useState<NewsAgentState | null>(null)
+  const [busy, setBusy] = useState<number | 'run' | null>(null)
+  const load = () => fetchNewsAdjustments('open').then(setData).catch(() => setData({ adjustments: [], items_read: 0, last_run: null }))
+  useEffect(() => { load() }, [])
+  const act = async (id: number, action: 'confirm' | 'revert') => {
+    setBusy(id)
+    try { await actOnNewsAdjustment(id, action) } finally { setBusy(null); load() }
+  }
+  const run = async () => {
+    setBusy('run')
+    try { await runNewsAgent() } finally { setBusy(null); load() }
+  }
+  const rows = data?.adjustments ?? []
+  return (
+    <Card className="p-4">
+      <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
+        <h2 className="font-display text-xl font-bold uppercase">News agent</h2>
+        <div className="flex items-center gap-3">
+          <span className="text-xs text-faint">
+            {data?.last_run ? `Last run ${formatAsOf(data.last_run.at)} · ${data.last_run.status}` : 'Not run yet'} · runs every 20 minutes
+          </span>
+          <button disabled={busy === 'run'} onClick={run}
+            className="rounded-lg bg-white/5 px-2.5 py-1 text-xs font-semibold hover:bg-white/10 disabled:opacity-50">
+            {busy === 'run' ? 'Running…' : 'Run now'}
+          </button>
+        </div>
+      </div>
+      {!data ? <p className="text-sm text-muted">Loading…</p> : rows.length === 0 ? (
+        <p className="text-sm text-muted">No changes in effect.</p>
+      ) : (
+        <ul className="divide-y divide-line/60">
+          {rows.map((a) => (
+            <li key={a.id} className="flex flex-wrap items-start justify-between gap-3 py-3">
+              <div className="min-w-0 flex-1">
+                <div className="flex flex-wrap items-center gap-2 text-sm">
+                  <Link to={`/player/${a.player_id}`} className="font-semibold hover:text-accent">{a.name}</Link>
+                  <span className="rounded bg-accent/15 px-1.5 py-0.5 text-[10px] font-bold uppercase text-accent">{NEWS_KIND[a.kind] ?? a.kind}</span>
+                  {a.state === 'pending' && <span className="rounded bg-gold/15 px-1.5 py-0.5 text-[10px] font-bold uppercase text-gold">Needs a look</span>}
+                  {a.state === 'noted' && <span className="text-[10px] font-bold uppercase text-faint">Noted only</span>}
+                  <span className="text-xs text-faint">{adjustmentLine(a)}{a.published_at ? ` · ${formatAsOf(a.published_at)}` : ''}</span>
+                </div>
+                <p className="mt-0.5 text-xs text-muted">{a.summary}</p>
+                {safeUrl(a.url) && <a href={safeUrl(a.url)} target="_blank" rel="noopener noreferrer" className="text-xs text-accent hover:underline">Read more</a>}
+              </div>
+              <div className="flex shrink-0 gap-2">
+                {a.state === 'pending' && (
+                  <button disabled={busy === a.id} onClick={() => act(a.id, 'confirm')}
+                    className="rounded-lg bg-accent px-2.5 py-1 text-xs font-semibold text-black disabled:opacity-50">Apply</button>
+                )}
+                <button disabled={busy === a.id} onClick={() => act(a.id, 'revert')}
+                  className="rounded-lg bg-white/5 px-2.5 py-1 text-xs font-semibold hover:bg-white/10 disabled:opacity-50">
+                  {a.state === 'pending' ? 'Dismiss' : 'Revert'}
+                </button>
+              </div>
+            </li>
+          ))}
+        </ul>
+      )}
+    </Card>
+  )
+}
+
 function StatusFlags() {
   const [flags, setFlags] = useState<StatusFlag[] | null>(null)
   const [busy, setBusy] = useState<number | null>(null)
@@ -157,7 +235,7 @@ function StatusFlags() {
                   <span className="text-xs text-faint">{f.source === 'espn_news' ? 'News' : 'Expert takes'}{f.published_at ? ` · ${formatAsOf(f.published_at)}` : ''}</span>
                 </div>
                 <p className="mt-0.5 text-xs text-muted">{f.detail || f.headline}</p>
-                {f.url && <a href={f.url} target="_blank" rel="noreferrer" className="text-xs text-accent hover:underline">Read more</a>}
+                {safeUrl(f.url) && <a href={safeUrl(f.url)} target="_blank" rel="noopener noreferrer" className="text-xs text-accent hover:underline">Read more</a>}
               </div>
               <div className="flex shrink-0 gap-2">
                 {KIND[f.kind].confirm && (
@@ -173,4 +251,15 @@ function StatusFlags() {
       )}
     </Card>
   )
+}
+
+/** Links come from news feeds: only plain web links, never javascript: or data: URLs. */
+function safeUrl(u: string | null | undefined): string | undefined {
+  if (!u) return undefined
+  try {
+    const p = new URL(u)
+    return p.protocol === 'https:' || p.protocol === 'http:' ? p.href : undefined
+  } catch {
+    return undefined
+  }
 }

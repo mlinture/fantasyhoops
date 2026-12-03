@@ -515,8 +515,304 @@ Rosters were re-read only nightly or on "Sync now", so pickups made during the d
 - **Face-value mode:** applies the same blend when the rankings are on Per game. Rest-of-season rankings already include it.
 - **Unchanged:** the production verdict already simulates the rest of the season.
 
+### D67. Teammate minutes
+Each projection was built from the player's own games only, so an injury changed the injured player's value but nobody else's. Example: Myles Turner hurt his knee, yet Kel'el Ware was still suggested as a drop.
+
+**What it does:** an absent teammate's minutes go to the players who play his position, and a teammate who returns or arrives takes some back.
+- **Measuring the change:** only the change against the player's own games counts: (share of his games the teammate played in) − (the teammate's expected presence from here).
+- **Two horizons:** rest of season (sets per-game values) and the next week (`near_factor`, used for this week's lineup, matchup and streaming math).
+- **Splitting minutes:** by position closeness × m·(40 − m)/40.
+- **Newly absent:** only a teammate who played in ≥3 of the team's last 5 games. Older absences are already in the player's recent games.
+- **Presence:** a healthy player's presence is how often he played in the team's last 10 games (0.9+ once back for 3 straight), so part-time bench players don't look like returns.
+
+**Backtest (every 2025-26 game tuned, 2026-27 held out):**
+- **Minutes error:** −3.9% / −4.4%.
+- **Fantasy-point error:** −1.6% / −0.9%.
+- **Best settings:** pass on 0.5 of an absent player's minutes, and take back 0.25 of a returning one's.
+- **Rejected:** raising per-minute production with a teammate out made fantasy points worse, and a player's own with/without splits (e.g. Fears with and without Murray) were too noisy to beat it.
+- **Scope:** current runs only; history checkpoints have no injury data.
+
+**Waivers:** pickup "opportunity" now uses this week's minutes change (it used to be any free agent sharing a position with an Out player). A drop candidate whose minutes rise this week counts against the swap and isn't offered as a stream-and-drop.
+
+### D68. News agent
+Every 20 minutes the app collects new ESPN NBA news items and new injury-report notes. Only when there's something new, it sends them to Claude (`claude -p`, no tools) along with the app's current view of each player named. Claude returns structured changes, which are applied as `NewsAdjustment`s:
+
+| Kind | What it changes |
+|---|---|
+| Injury timeline | Status and return date |
+| Minutes limit | Caps projected minutes |
+| Trade / signing | The player's NBA team, at once |
+| Waived | Off the roster |
+| Suspension | Out until the given date |
+| Season over / retired | Out until next season / for good |
+| Role | Noted only |
+
+**Rules:**
+- **Order of precedence:** manual override, then the agent, then the injury feed.
+- **The feed can overtake the agent:** a newer feed report with a different status or its own return date supersedes it.
+- **Expiry:** adjustments expire (return date + 2 days, or a per-kind number of days).
+- **Held for review:** a trade, waiver, season-ending or retirement item without high confidence, and any low-confidence item, waits on the admin page.
+- **After a change:** an event queues the recompute, and teammate minutes (D67) follow.
+- **Admin page:** lists the changes in effect, with Apply / Revert / Run now.
+- **Fallback:** the keyword scanner (D62) keeps running.
+
+### D69. Loading: cached rosters, fresh values
+**Before:** pages loaded in a chain. Rankings loaded first, then the league list, then rosters (the first request was thrown away and sent again), then each panel. When rosters were over 5 minutes old, the server re-read ESPN while the request waited, and panels blanked on every reload.
+
+**Now:**
+- **Server, rosters:** requests always answer from the stored rosters. Older than 3 minutes starts one background re-sync. The scheduler re-syncs every 5 minutes.
+- **Server, caches:** team strength is cached like waivers. After every recompute or roster sync, the league page, power rankings, activity, rankings (redraft and dynasty) and your synced team's strength, waivers and trade suggestions are rebuilt in the background (`api/warm.py`).
+- **Browser, saved copies:** the browser keeps the last rankings, league list and rosters, and shows them at once on the next visit.
+- **Browser, refreshes:** the league list and rosters load in parallel with rankings. A cheap `/api/meta` check every 2 minutes refetches values only when there's a new projection run. Rosters re-poll every 2 minutes. Panels keep their data on screen while refreshing and only refetch when rosters or projections actually changed.
+
+**Sort and group** (roster, trade-page rosters, Rankings):
+- **Sort:** value, plus fantasy points (points leagues) or strongest category (category leagues). Narrowed in D70.
+- **Group:** none, tier, position, NBA team, health.
+- Category leagues show each player's strongest categories as chips.
+
+### D70. Day-by-day matchup, fewer sorts, steadier loading, safer drops
+- **Day by day (matchup tab):**
+  - Each remaining day shows each player's line: per-game projection × near-term minutes factor × chance to play. Points leagues show fantasy points; category leagues show the stat line.
+  - Bench players are shown greyed and don't count. Starters' days add up to the weekly projection: "scored + projected = total".
+- **Sorting:** narrowed (owner's call) to value, plus fantasy points (points leagues) or strongest category (category leagues). D69's grouping options stay.
+- **Loading:**
+  - Panels are keyed by content (projection run + roster signature + date), not by clock time.
+  - Every panel shows its saved copy at once and always re-checks in the background. A saved copy can predate a server change even when the key matches.
+  - Saved copies use the `fh.cache.v2:` prefix, and older copies are deleted.
+  - A roster response marked `refreshing` triggers one re-fetch 6 seconds later.
+  - Identical concurrent server requests share one computation (`single_flight`).
+  - The live score poll runs only while the tab is visible.
+- **Drops:** a stream (a pickup for this week's games) may only drop someone within `[waivers] stream_ros_tolerance` (3.0) value over the rest of the season. Having fewer games left this week is not a reason to drop a better player. Kel'el Ware was dropped for a player worth 5 less over the rest of the season.
+
+### D71. One drop per pickup
+**Before:** every pickup was compared against the roster's single weakest player, so the drop list could only ever name that player. Parlay Ray showed one drop (Ayton) while Collier, Sexton and Dort also lost to several free agents.
+
+**Now:**
+- **Candidates:** the 5 lowest players by lineup value, plus anyone out for the season. A player headed to a free IR slot isn't a drop.
+- **Pairing:** pickups are paired one-to-one with players. The best pickup replaces the weakest player it beats, the next best takes the weakest one left, and so on.
+- **Threshold:** a swap is listed only when it gains at least `[waivers] drop_min_gain` (3.0): value over the rest of the season plus the minutes, form and ownership signals.
+- **Rest-of-season floor:** every drop, pickup or stream, also needs the replacement to be worth at least `[waivers] drop_min_ros` (1.0) more over the rest of the season. An even swap (+0) or a worse player is never listed as a drop, however good the week's schedule looks. This was the owner's call.
+- **Small edges:** when the value edge is under 3, the row names the signal that tips it.
+- **Streams:** each free agent appears in one drop row only, and D70's rest-of-season tolerance still applies.
+- **Next game:** each streamer row shows the player's next game this week: date, chance to play, projected fantasy points (points leagues) and stat line. It uses the same per-game calculation as the Day by day card (`model.game_line` / `next_game`).
+- **Result:** drop counts now follow how weak each roster is (2–5 per team in Fantasy Ball), not a fixed one.
+
+### D72. Opponent adjustment for this week's games
+**What it does:** each of this week's games scales a player's per-game line by its opponent:
+- **Pace:** 1 + (opponent pace − league pace) ÷ his team's pace.
+- **Defense:** what the opponent allows, per stat. It blends half team-wide (per possession) and half against the player's position group (guards / forwards / centers, per minute), each ÷ league average.
+- **Pulled toward average:** the defense number gets weight n ÷ (n + 25), where n is the opponent's games played.
+- **Limits:** nothing moves before the opponent has 5 games, each stat is capped at ±15%, and makes and attempts follow points, so shooting percentages don't change.
+
+**Where it applies:** the Day by day card, streamer next-game lines and the weekly matchup projection, which uses the average over the days the player starts. Rest-of-season values and trades don't use it. The page shows the opponent ("vs BOS" / "@ BOS") but not the adjustment percentage (owner's call). Code: `engine/matchup.py`, settings in `[projection.matchup]`.
+
+**Backtest** (every player-game after a player's 10th, only data from earlier in the season; tuned on 2025-26, 2026-27 held out):
+
+| Measure | 2025-26 (tuned) | 2026-27 (held out) |
+|---|---|---|
+| Fantasy-point error per game, predicted minutes | −0.50% | −0.19% |
+| Same error, given the actual minutes | −1.2% | −0.15% |
+| Games marked down >4%: actual ÷ old projection | 0.94 | 0.92 |
+| Games marked up >4%: actual ÷ old projection | 1.09 | 1.02 |
+
+- The held-out gain is smaller because early in a season opponents have few games, so their defense numbers are pulled close to average.
+- Weights from 1.0 to 1.5 tied, so 1.0 was kept.
+- **Back-to-backs:** players who played the second night logged slightly more minutes than usual, not fewer, so back-to-backs aren't adjusted. Rest days that show up as missed games aren't modeled yet.
+
+### D73. Injury status for the next game: trust "Out", read the note
+**Before:** an Out player whose source return date had arrived or passed counted as available from that date. Banchero was listed Out ("four-to-six weeks"), but the return estimate of Nov 29 put him at 85% to play that day. Ten rostered players had the same problem. Separately, most short injuries are filed as "Day-To-Day" (60%), even when the note says "doubtful for Sunday's game".
+
+**Checked against games played** Nov 23–28, using the status at tip-off from the status-change log:
+
+| Status at tip-off | Played |
+|---|---|
+| Out | 0 of 152 |
+| Out, note says probable for that game | 3 of 3 |
+| Day-to-day, note says probable | 7 of 8 |
+| Day-to-day, note says questionable | 5 of 7 |
+| Day-to-day, note says ruled out | 0 of 2 |
+
+**Now:**
+- **Out = misses his next game,** whatever the return date says. This applies to lineups, daily projections and the season-long games-missed count, which is at least 1.
+- **The note decides one game:** when the latest note names the player's next game ("questionable for Sunday's game"), that game uses the note's status from `[availability]`. A note naming a day more than 3 days after it was written is treated as last night's game and ignored.
+- **Out players** only come off zero when the note says probable for that game.
+- Code: `injury_notes.game_status`, `leagues.note_game_status`, `model.lineup_players`.
+
+**Not changed:**
+- Games after the next one for an Out player whose return date has passed still use the healthy chance until the feed updates. There's no data yet on how long those players stay out.
+- Day-to-day players whose note is about another day stay at 60%. Only 2 of 8 played, but the sample is too small to change it.
+
+### D74. HTTP 500s under load: database connection pool
+**Cause:** the SQLite engine used SQLAlchemy's default pool of 5 connections plus 10 overflow. The API serves up to 40 requests at once, plus the scheduler and the cache warm-up (D69/D70). Every request holds a connection, including while it waits for another request's shared calculation (`single_flight`). A busy page load (My Team makes about six calls) during a warm-up used up all 15. The next request waited 30 s and failed with `QueuePool limit ... reached`, which the site showed as "HTTP 500", e.g. on "Trades worth offering". Reproduced with 16 concurrent requests through the dev proxy: 1 of 109 failed.
+
+**Fix:**
+- **Server:** the pool is 20 + 60 overflow with a 60 s timeout. SQLite connections are cheap.
+- **Browser:** every GET retries twice (after 1.5 s and 4 s) on a 5xx or a dropped connection, such as the API restarting. Only then is an error shown.
+
+**Audit:**
+- **Reads:** in-process, every GET the site uses, for both leagues, all 24 teams, points and categories, all value sources, formats and modes, plus 207 player pages and breakdowns: 1,189 calls, no 5xx.
+- **Load:** through the proxy at 16 concurrent, 3 rounds from cold caches: 327 of 327 OK after the fix.
+- **Writes:** on a copy of the database (propose and every trade action, repeated actions, evaluate and balance with forced drops, three-team and hypothetical trades, scoring configs, admin without a session, malformed parameters): no 5xx. Bad input returns 4xx.
+
+### D75. Sleeper leagues and lock-in weeks
+**What Sleeper is:** points leagues only. The default mode is lock-in (`settings.game_mode = 1`): one game per player counts each week. After a game, and before the player's next one, the manager may lock that score, which can't be undone. A player never locked scores his team's last game of the week, even a 0 if he sits. Only a game played from a starting slot counts or can be locked. Sleeper weeks are our calendar weeks: on CypHype, 138 of 145 week-5 player scores equal one of his games that Monday–Sunday exactly. The other 7 are within one point (stat corrections), compared with 11 and 5 matches for the weeks either side.
+
+**Sync** (`sources/sleeper.py`, `ingest/sleeper_league.py`): the public API, no sign-in.
+- League settings, teams (team name or display name), rosters (the reserve slot is IR), every week's pairings, final scores for finished weeks, completed transactions, and this week's board. The board is each starting slot's score; those add up to Sleeper's team total.
+- Players map by name + birth date, with team as the tiebreaker. One fallback: the only player by that name, same team and birth year (Zach Edey's birth dates differ by two months).
+- The username finds your team. The league re-syncs with ESPN's on the scheduler and the background refresh.
+- Live matchups use Sleeper's own totals, since only Sleeper knows what's locked.
+
+**Bonus scoring** (`engine/bonuses.py`): double-double, triple-double, 40/50-point, 20-rebound and 15-assist games are per-game probabilities in every projection, so any points league can weight them.
+- Each rate is the player's own games this season, shrunk toward an estimate from his projected line, worth 15 games.
+- Box scores carry the events too, so actual totals score them.
+- The CypHype scoring with bonuses reproduces Sleeper's player scores (above).
+
+**Lock-in math** (`engine/lockin.py`): each player's week is an optimal-stopping problem over his remaining games.
+- Last game: V = p·μ. Earlier games: lock if the score is at least the value of waiting, so V = p·E[max(X, V_after)] + (1−p)·V_after.
+- X is normal around his projection (opponent and teammate adjustments included). σ is his fantasy-point spread over his last 30 games, blended with 0.35 × mean worth 10 games; 0.35 is the median spread ÷ mean, 0.353 in 2025-26 and 0.330 in 2026-27.
+- The decision originally used 0.65·σ of the player's own spread, calibrated on player-weeks below. **Superseded by D76:** the decision now uses a pool-wide spread (0.35 × projection, × 0.5), so a volatile player isn't credited with more lock-in value.
+
+| Policy | Expected locked score per player-week |
+|---|---|
+| Our model, predicted (2025-26) | 15.69 |
+| Our thresholds, what they actually banked (2025-26) | 15.40 (−1.9%) |
+| Held out 2026-27: predicted vs banked | 17.36 vs 17.60 (+1.4%) |
+| Always lock the first game | 13.11 |
+| Never lock | 11.46 |
+
+- A team's week is the sum over the starting slots filled by the players with the best expected locked score. This was checked against simulated weeks with slot rotation: 229.0 predicted vs 228.7, over 600 team-weeks. Variance comes from the same thresholds under the full σ.
+- This week, a starter's score on the board is a floor that can still be locked: V = max(score, value of waiting). The plan says "lock now" when the score beats waiting.
+- On CypHype, the projected average team week (209.1) matches the real average of the 60 finished team-weeks (209.8).
+
+**Values and trades:** rest-of-season value in a lock-in league = weeks the player is around × a typical week's locked score (3.5 games). Extra games only add chances at one score, and a missed game costs little. The trade shortlist uses the same week value. Matchup odds, pickups and the full trade evaluation run on the lock-in weekly projection automatically.
+
+**Page:** League → Sleeper takes a username (picks the league, or lists them) or a league link/ID. My Team → Matchup shows a lock-in plan instead of day by day: on the board now, expected by Sunday, and per player "Lock 42.5 now", "Sun: lock if 31+" or "last game, counts as is".
+
+**Assumptions, as checked (D76):**
+- Which scores are locked: still not in Sleeper's API. A board score is treated as lockable while the player has games left.
+- Trade deadline "week N" closes when week N's final game ends (Sleeper help page), not when it starts. Stored as 11:59 PM Eastern on that week's Sunday.
+- Positions now come from Sleeper, not our eligibility.
+- A dropped player's points leave with him. Across 57 completed CypHype drops, the dropped player never appears in the team's matchup afterwards, and the team total always equals its current starters' points.
+- Zach Edey: still mapped by the name + team + birth-year fallback; the two sources' birth dates still differ.
+
+### D76. Per-league scoring and positions; lock-in value is volatility-neutral
+**Per-league settings.** A synced league is valued only by its own settings: scoring, lock-in, team count, roster size, and positions from that league's platform.
+- `api/main.py resolve_settings`: a real league uses its stored settings and `league_positions`. The sample league, or no league, uses the League page's manual settings.
+- Importing a league no longer overwrites the site-wide manual settings.
+- The rankings cache key now includes lock_in, num_teams and roster_spots. Before, two points leagues with the same weights shared a cache entry.
+- Example: Wembanyama projects 70.2 FP/G under Fantasy Ball's ESPN scoring and 40.7 under CypHype's Sleeper scoring.
+
+**Platform positions.**
+- ESPN leagues use ESPN eligibility.
+- Sleeper leagues use Sleeper's `fantasy_positions` for every mapped player on an NBA team (527 players).
+- 60 of the top 150 differ. For example, Cooper Flagg is PF/SF on ESPN and PG/SG/SF on Sleeper.
+
+**Volatility in lock-in leagues.** The owner's view was that a volatile player is worth less than a steady one with the same average. The data says volatility neither helps nor hurts.
+
+Backtest setup: 2025-26, 2179 player-weeks with a mean of at least 15 FP and 3–4 games. Each player-week was split by quintile of the player's spread ÷ mean, and the realized score was what the decision rule banked.
+
+| CV quintile (steadiest → most volatile) | Realized banked ÷ mean | Old model's prediction (own σ) |
+|---|---|---|
+| 1 | 1.088 | 1.113 |
+| 2 | 1.088 | — |
+| 3 | 1.055 | — |
+| 4 | 1.134 | — |
+| 5 | 1.089 | 1.194 |
+
+The realized column is flat. Using his own σ overrated volatile players by about 10%.
+
+The decision now uses a pool-wide spread: 0.35 × the projection × 0.5. The player's own σ is kept only for the variance of matchup odds.
+
+| Pool spread, shrink 0.5 | Predicted ÷ mean | Banked ÷ mean | Error |
+|---|---|---|---|
+| 2025-26 | 1.115 | 1.087 | +2.6% |
+| 2026-27 held out (279 player-weeks, 8+ prior games) | 1.117 | 1.173 | −4.8% |
+
+Shrink 0.4 fit 2025-26 closer (1.091 vs 1.086). We kept 0.5 because its errors on the two seasons are opposite in sign.
+
+Rankings and trade values in lock-in leagues therefore don't penalize or reward volatility. Revisit if a full season of 2026-27 data shows a slope across the quintiles.
+
+**Ops note:** stale `fh.cli serve` processes from earlier restarts couldn't bind the port, but their schedulers kept running and re-synced with old code. That's how the trade deadline reverted to Feb 14. Kill all serve processes before restarting.
+
+### D77. League switcher in the header; shorter copy
+- **Switcher:** the league picker moved from My Team to the header, so it's on every page.
+  - Each row shows the platform, your team, team count and format, with a link to add a league.
+  - The pick is saved in the browser and on the server (`/api/me/prefs`, by visitor cookie), together with your team in each league. A cleared browser gets it back.
+- **Smooth switching:**
+  - Rankings and league data are kept per league for the session.
+  - The other leagues are fetched in the background, so switching to them is instant.
+  - A league that isn't cached yet dims the page and shows a thin progress bar until its data arrives. Settings toggles don't dim the page.
+- **Copy:** cut method explanations, hints and repeated context across the site, including server-written waiver reasons, trade summaries, mover reasons and sync notes. The "how it's calculated" sections stay but are condensed.
+- **Ops:** `fh.cli serve` now ends its process when the server stops (`os._exit`), so a scheduler thread can't keep a stopped server alive (D76 ops note).
+
+### D78. Minutes ramp: no ramp for a player who sits again after returning
+**Problem:** Jaylin Sellers (CHI) had played 7 of 20 team games, averaging 9.9 minutes. He missed 6 straight games, played 22 minutes once, then missed 3 more. The return-from-absence ramp treated that one game as a recovery in progress. Because 22 was above his old 7.8 minutes, it projected 22 minutes from then on. He rose from #300+ to #146 and topped the risers list.
+
+**Evidence** (2025-26, 8 cutoffs; "minutes per team game" counts missed games as 0 and keeps every player, unlike the standard backtest, which only scores players with 10+ games after the cutoff):
+
+| Ramp variant | Min RMSE, games played | Min RMSE, per team game | Times fired |
+|---|---|---|---|
+| Off | 4.530 | 7.935 | 0 |
+| Old rule | 4.473 | 7.952 | 305 |
+| **No team games missed since returning (adopted)** | 4.521 | 7.938 | 97 |
+| + 3 games back before trusting above-old-level minutes | 4.526 | 7.936 | 82 |
+| Pre-absence minutes ≥ 15 | 4.549 | 7.964 | 172 |
+
+Counting every team game, the old rule was worse than no ramp. The adopted guard scores about the same as no ramp per team game and better than no ramp on games played. `[projection.ramp] max_missed_since = 0`. Sellers now projects 11.6 minutes (#355).
+
+**Not changed (owner to decide): healthy availability floor 0.60.** A healthy player is assumed to play at least 60% of team games, so Sellers is credited with 60% though he has played 35%.
+
+| Floor | Games-played share RMSE | Min per team game RMSE |
+|---|---|---|
+| 0.6 (current) | 0.322 | 7.938 |
+| 0.5 | 0.314 | 7.950 |
+| 0.4 | 0.311 | 7.989 |
+| 0.3 | 0.311 | 8.019 |
+
+A lower floor predicts games played better and minutes per team game worse, so neither choice wins on both.
+**Owner's decision (Dec 2): 0.50**, the middle ground. Fringe players are discounted more for games they sit, at a small cost in minutes accuracy.
+
+### D79. Hosting for friends: per-browser leagues, no sample league, public-mode safeguards
+The site goes on Vercel for friends. The backend stays on the owner's Mac behind a Cloudflare Tunnel: the 1.1 GB database, the scheduler and the news agent can't run on Vercel. Setup steps are in `docs/HOSTING.md`.
+
+**Leagues are private to the browser that imported them.** `leagues.owner_visitor_id` holds the `fh_vid` cookie of the importer.
+- Every league lookup (detail, rankings, movers, trades, live, waivers, power, sync, delete) returns 404 for anyone else.
+- Each browser imports its own copy, so a friend can't reuse another browser's stored ESPN cookies.
+- A browser can import at most 10 leagues.
+- Leagues from before this change have no owner. They are visible locally only; on the public site, signing in as admin claims them.
+- `DELETE /api/leagues/{id}` removes a league and everything stored with it, including its ESPN cookies.
+
+**The sample league is gone** (owner's call). With no league imported, rankings use ESPN default points. My Team, Trade's team impact and the nav tab are grayed out and point to the import page. The proposal/accept/veto workflow, `POST /api/leagues` and the roster add/drop endpoints only served the sample league and are removed. The engine workflow code stays, under its tests.
+
+**Public mode** (`serve --public`, FH_PUBLIC=1):
+- Requests without the proxy secret get 404. The secret is added by the Vercel function `api/proxy.js` and is never in the repo.
+- Client IP comes from that proxy and drives per-IP and global rate limits.
+- Writes require `X-FH-Client: web` (CSRF).
+- Cookies are Secure; API docs are off; forwarded headers are not trusted.
+- An admin key from the environment must be at least 20 characters.
+
+**Also fixed:**
+- Responses carry nosniff, frame-deny, no-referrer and `Cache-Control: private` headers. The site sets CSP, HSTS and Permissions-Policy (`vercel.json`).
+- Sleeper usernames are URL-escaped.
+- Admin news links accept only http(s) (blocks `javascript:` links from feeds).
+- Points weights are bounded and finite; request lists are capped.
+- `.vercelignore` allowlists the site files so the backend and database can't be uploaded.
+- `npm audit fix` upgraded react-router (high severity).
+
+**Verification:**
+- `tests/test_security.py`: ownership, deletion, removed endpoints, public mode, rate limits.
+- An end-to-end run of `api/proxy.js` against a public-mode server: 404 without the secret, 403 without the header, 429 on the 6th sign-in, 502 when offline.
+- A browser check of the no-league site through the proxy.
+
+**Known and accepted:**
+- Leagues follow a browser cookie. A friend on a second device re-imports there.
+- Rate limits are in memory and reset on restart.
+- ESPN cookies are stored unencrypted in the local database; the key would live on the same disk.
+- `tar` (via Tailwind's build tooling, never shipped) still has an advisory with no fix inside Tailwind 4.1.
+
 ## Open items for the owner (brief §11)
 1. Personal/friends project or commercial? Basketball Reference data and the free unofficial APIs aren't licensed for commercial redistribution.
 2. Deployment target — decides whether NBA.com is reachable (D1).
 3. Budget for paid data (BALLDONTLIE as a cheap NBA.com fallback; RotoWire for injuries/news). Phase 7's plumbing is ready; it needs a choice and a key.
-4. Authentication: required before anyone else can reach the API (D27).
+4. ~~Authentication: required before anyone else can reach the API (D27).~~ Per-browser league ownership plus public-mode safeguards (D79); no accounts.

@@ -6,35 +6,40 @@ import {
   leagueLabel, orderCats, type Cat, type PtsStat,
 } from '../lib/league'
 import { parseEspnLeagueId, parseFantraxLeagueId, parseSleeperInput } from '../lib/sync'
-import { activateConfig, deleteConfig, errorMessage, fetchLeague, fetchSavedConfigs, importEspnLeague, saveConfig, type ImportResult, type SavedConfig } from '../lib/api'
+import {
+  activateConfig, deleteConfig, deleteLeague, errorMessage, fetchSavedConfigs, importEspnLeague, importSleeperLeague, saveConfig, sleeperLookup,
+  type ImportResult, type SavedConfig, type SleeperLeagueChoice,
+} from '../lib/api'
 import { Card, Segmented, SectionTitle } from '../components/ui'
 
 export default function League() {
-  const { league, setLeague } = useSettings()
-  const synced = league.source !== 'manual'
+  const { league: current, manualLeague: league, setLeague, scoringLeagueId } = useSettings()
+  const platform = current.source === 'sleeper' ? 'Sleeper' : 'ESPN'
 
-  // Any manual edit turns a synced league back into a manual one.
+  // Your own scoring, used until a league is imported (ESPN points by default); imported leagues keep their own.
   const edit = (patch: Partial<typeof league>) => setLeague({ ...league, ...patch, source: 'manual', name: undefined })
 
   return (
     <div className="space-y-4">
-      <SectionTitle sub="Rankings, trade values and team grades all score against these settings.">League Settings</SectionTitle>
+      <SectionTitle>Leagues</SectionTitle>
 
       <Card className="flex items-center justify-between gap-3 p-4">
         <div>
           <div className="text-xs font-bold uppercase tracking-widest text-muted">Scoring now</div>
-          <div className="mt-0.5 font-display text-2xl font-bold">{leagueLabel(league)}</div>
-          <div className="text-xs text-faint">{synced ? `Following ${league.source === 'espn' ? 'ESPN' : 'Yahoo'}${league.name ? ` · ${league.name}` : ''}` : 'Set manually · no account needed'}</div>
+          <div className="mt-0.5 font-display text-2xl font-bold">{scoringLeagueId != null ? current.name ?? leagueLabel(current) : leagueLabel(current)}</div>
+          <div className="text-xs text-faint">{scoringLeagueId != null
+            ? `${current.scoring === 'points' ? 'Points' : `${current.cats.length} categories`} · from ${platform}`
+            : 'Set below'}</div>
         </div>
         <Link to="/" className="shrink-0 rounded-xl bg-accent px-4 py-2 text-sm font-bold text-black">See rankings</Link>
       </Card>
 
       <SyncedRules />
-      <ConnectCard initial={league.source === 'yahoo' ? 'yahoo' : 'espn'} />
+      <ConnectCard initial={current.source === 'sleeper' ? 'sleeper' : 'espn'} />
 
       <div className="flex items-center gap-3 pt-2">
         <span className="h-px flex-1 bg-line" />
-        <span className="text-xs font-bold uppercase tracking-widest text-faint">or set it up yourself</span>
+        <span className="text-xs font-bold uppercase tracking-widest text-faint">or set scoring by hand</span>
         <span className="h-px flex-1 bg-line" />
       </div>
 
@@ -83,24 +88,28 @@ function SyncedRules() {
        acq.waiver_hours ? `${acq.waiver_hours}h on waivers` : null,
        acq.budget ? `FAAB budget ${acq.budget}` : null].filter(Boolean).join(', ')
     : '—'
+  const sleeper = src.platform === 'sleeper'
+  const platform = sleeper ? 'Sleeper' : 'ESPN'
   const rows: [string, React.ReactNode][] = [
     ['Scoring', d.scoring_type === 'points'
       ? <span className="flex flex-wrap gap-1.5">{weights.map(([k, v]) => <span key={k} className="rounded bg-white/5 px-1.5">{PTS_LABEL[k as PtsStat] ?? k} {v > 0 ? '+' : ''}{v}</span>)}</span>
       : `${d.scoring_type === 'roto' ? 'Rotisserie' : d.matchup_format === 'each_category' ? 'H2H each category' : 'H2H most categories'}: ${st.categories.map((c) => CAT_LABEL[c as Cat] ?? c).join(', ')}`],
     ['Roster', slots.map(([k, n]) => `${n > 1 ? `${n}× ` : ''}${k === 'BENCH' ? 'Bench' : k}`).join(' · ')],
-    ['Pickups', acq ? (acq.limit == null ? 'No weekly limit' : (acq.scales_with_days || acq.per === 'day' ? `${Math.round(acq.limit * 7)} per matchup (any day; shorter matchups get fewer, e.g. ${Math.round(acq.limit * 6)} in a 6-day week)` : `${acq.limit} per matchup`)) + (acq.season_limit != null ? `, ${acq.season_limit} per season` : '') : '—'],
+    ['Pickups', acq ? (acq.limit == null ? 'No weekly limit' : (acq.scales_with_days || acq.per === 'day' ? `${Math.round(acq.limit * 7)} per matchup` : `${acq.limit} per matchup`)) + (acq.season_limit != null ? `, ${acq.season_limit} per season` : '') : '—'],
     ['Waivers', waivers],
     ['Trades', `${deadline ? `deadline ${deadline}` : 'no deadline'}${src.trade?.veto_votes ? `, ${src.trade.veto_votes} veto votes overturn a trade` : ''}`],
-    ['Season', `${st.regular_season_weeks} regular-season matchups · top ${st.playoff_teams} make the playoffs${r?.playoff_seeding_rule ? `, ties broken by ${SEEDING[r.playoff_seeding_rule] ?? r.playoff_seeding_rule.toLowerCase()}` : ''}`],
-    ['Lineups', r?.lineup_lock ? LOCK[r.lineup_lock] ?? r.lineup_lock.toLowerCase() : '—'],
+    ['Season', `${st.regular_season_weeks} weeks · top ${st.playoff_teams} make the playoffs${r?.playoff_seeding_rule ? ` · tiebreak: ${SEEDING[r.playoff_seeding_rule] ?? r.playoff_seeding_rule.toLowerCase()}` : ''}`],
+    ['Lineups', sleeper
+      ? (r?.lock_in ? 'Lock-in: one game per player counts' : 'Every game a starter plays counts')
+      : r?.lineup_lock ? LOCK[r.lineup_lock] ?? r.lineup_lock.toLowerCase() : '—'],
   ]
   if (r?.divisions && r.divisions.length > 1) rows.push(['Divisions', r.divisions.join(', ')])
   if (r?.games_limits && Object.keys(r.games_limits).length) rows.push(['Games limits', 'set (not modelled yet)'])
   return (
     <Card className="p-5">
       <div className="mb-3 flex flex-wrap items-baseline justify-between gap-2">
-        <h2 className="font-display text-xl font-bold uppercase"><span className="mr-2 rounded bg-[#d00] px-1.5 py-0.5 align-middle text-[10px] text-white">ESPN</span>{d.name} rules</h2>
-        <span className="text-xs text-faint">read from ESPN · synced {new Date(src.synced_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>
+        <h2 className="font-display text-xl font-bold uppercase"><span className="mr-2 rounded px-1.5 py-0.5 align-middle text-[10px] text-white" style={{ background: sleeper ? '#14b8a6' : '#d00' }}>{platform}</span>{d.name} rules</h2>
+        <span className="text-xs text-faint">read from {platform} · synced {new Date(src.synced_at).toLocaleString(undefined, { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' })}</span>
       </div>
       <dl className="grid gap-x-4 gap-y-2 text-sm sm:grid-cols-[8rem_1fr]">
         {rows.map(([k, v]) => (
@@ -110,9 +119,40 @@ function SyncedRules() {
           </div>
         ))}
       </dl>
-      {src.unsupported.length > 0 && <p className="mt-3 text-xs text-gold">Not scored by this app yet: {src.unsupported.join(', ')}.</p>}
-      <p className="mt-3 text-xs text-faint">Rankings, trades, matchups and waivers for this league use these rules. Change them on ESPN; they're re-read nightly or with “Sync now” on My Team.</p>
+      {src.unsupported.length > 0 && <p className="mt-3 text-xs text-gold">Not scored yet: {src.unsupported.join(', ')}.</p>}
+      <div className="mt-3 flex flex-wrap items-center justify-between gap-2">
+        <p className="text-xs text-faint">Change these on {platform}. They sync nightly.</p>
+        <RemoveLeague id={d.league_id} name={d.name} />
+      </div>
     </Card>
+  )
+}
+
+/** Deletes the league from this site (rosters, results and any saved ESPN cookies). Two clicks. */
+function RemoveLeague({ id, name }: { id: number; name: string }) {
+  const { reloadLeague } = useSettings()
+  const [armed, setArmed] = useState(false)
+  const [state, setState] = useState<{ busy: boolean; error: string | null }>({ busy: false, error: null })
+  useEffect(() => { setArmed(false) }, [id])
+  const remove = async () => {
+    setState({ busy: true, error: null })
+    try {
+      await deleteLeague(id)
+      setArmed(false)
+      setState({ busy: false, error: null })
+      reloadLeague()
+    } catch (e) {
+      setState({ busy: false, error: errorMessage(e) })
+    }
+  }
+  if (!armed) return <button onClick={() => setArmed(true)} className="text-xs font-semibold text-muted hover:text-down">Remove league</button>
+  return (
+    <span className="flex items-center gap-2 text-xs">
+      <span className="text-muted">Remove {name} from this site?</span>
+      <button onClick={remove} disabled={state.busy} className="rounded-lg bg-down px-2.5 py-1 font-bold text-white">{state.busy ? 'Removing…' : 'Remove'}</button>
+      <button onClick={() => setArmed(false)} className="font-semibold text-muted hover:text-ink">Cancel</button>
+      {state.error && <span className="text-down">{state.error}</span>}
+    </span>
   )
 }
 
@@ -122,7 +162,7 @@ type Platform = 'espn' | 'yahoo' | 'sleeper' | 'fantrax'
 const PLATFORMS: { id: Platform; label: string; color: string; status: 'live' | 'soon' }[] = [
   { id: 'espn', label: 'ESPN', color: '#d00', status: 'live' },
   { id: 'yahoo', label: 'Yahoo', color: '#6001d2', status: 'soon' },
-  { id: 'sleeper', label: 'Sleeper', color: '#14b8a6', status: 'soon' },
+  { id: 'sleeper', label: 'Sleeper', color: '#14b8a6', status: 'live' },
   { id: 'fantrax', label: 'Fantrax', color: '#2563eb', status: 'soon' },
 ]
 
@@ -134,7 +174,7 @@ function ConnectCard({ initial }: { initial: Platform }) {
     <Card className="overflow-hidden">
       <div className="p-5 pb-3">
         <h2 className="font-display text-xl font-bold uppercase">Connect your league</h2>
-        <p className="mt-1 text-sm text-muted">We read your scoring, rosters, schedule and standings, and detect the format (H2H categories, most categories, roto or points). Your My Team and Trade pages then use your real league.</p>
+        <p className="mt-1 text-sm text-muted">Imports scoring, rosters, schedule and standings.</p>
       </div>
 
       <div role="tablist" aria-label="Platform" className="scrollbar-none flex gap-1.5 overflow-x-auto px-5">
@@ -198,7 +238,7 @@ const K = ({ children }: { children: React.ReactNode }) => <kbd className="round
 const Code = ({ children }: { children: React.ReactNode }) => <code className="rounded bg-white/5 px-1 font-mono text-[12px]">{children}</code>
 
 function EspnPanel() {
-  const { setLeague, adoptLeague } = useSettings()
+  const { adoptLeague } = useSettings()
   const [v, setV] = useState('')
   const [isPrivate, setPrivate] = useState(false)
   const [s2, setS2] = useState('')
@@ -212,11 +252,7 @@ function EspnPanel() {
     setState({ busy: true, error: null, result: null })
     try {
       const r = await importEspnLeague(leagueId!, isPrivate ? s2.trim() : undefined, isPrivate ? swid.trim() : undefined)
-      // Score rankings the way this league does.
-      const d = await fetchLeague(r.league_id, '')
-      setLeague(d.scoring_type === 'points'
-        ? { ...DEFAULT_LEAGUE, source: 'espn', name: d.name, scoring: 'points', weights: { ...DEFAULT_LEAGUE.weights, ...Object.fromEntries(PTS_STATS.map((k) => [k, d.settings.points_weights[k] ?? 0])) } }
-        : { ...DEFAULT_LEAGUE, source: 'espn', name: d.name, scoring: 'cats', cats: orderCats(d.settings.categories.filter((c): c is Cat => (ALL_CATS as readonly string[]).includes(c))) })
+      // Selecting it is enough: a synced league is always scored by its own settings (your League-page ones are kept).
       adoptLeague(r.league_id, r.my_team_id)
       setS2('')
       setSwid('')
@@ -228,18 +264,16 @@ function EspnPanel() {
 
   return (
     <div className="space-y-4">
-      <Steps title="How to connect an ESPN league">
-        <li>Open your league on <b>fantasy.espn.com</b> (Fantasy Basketball) and copy the address from your browser. It contains <Code>leagueId=12345678</Code>. The number alone works too.</li>
-        <li><b>Public league?</b> Paste it below and press Sync. (Your commissioner can make it public in <i>League → Settings → Basic Settings → Make League Viewable to Public</i>.)</li>
-        <li><b>Private league?</b> ESPN has no “sign in with ESPN” for other apps, so we need two cookies from a browser where you're signed in to ESPN, <Code>espn_s2</Code> and <Code>SWID</Code>:
+      <Steps title="Connect ESPN">
+        <li>Copy your league's address from <b>fantasy.espn.com</b> (it contains <Code>leagueId=12345678</Code>), or just the number.</li>
+        <li><b>Private league?</b> You'll also need two cookies, <Code>espn_s2</Code> and <Code>SWID</Code>, from a browser signed in to ESPN:
           <ul className="mt-1 list-disc space-y-1 pl-5 text-ink/75">
             <li><b>Chrome / Edge:</b> on fantasy.espn.com press <K>F12</K> (Mac: <K>⌥</K><K>⌘</K><K>I</K>) → <i>Application</i> tab → <i>Storage → Cookies → https://fantasy.espn.com</i>. Copy the <i>Value</i> of each.</li>
             <li><b>Safari:</b> turn on <i>Settings → Advanced → Show features for web developers</i>, then <i>Develop → Show Web Inspector → Storage → Cookies</i>.</li>
             <li><b>Firefox:</b> <K>F12</K> → <i>Storage</i> → <i>Cookies</i>.</li>
           </ul>
         </li>
-        <li>With your SWID we find <b>your team</b> automatically. Otherwise pick it at the top of My Team.</li>
-        <li>Rosters, records and results re-sync every night at 11 PM ET. Use <i>Sync now</i> on My Team any time.</li>
+        <li>Syncs nightly. <i>Sync now</i> on My Team updates it anytime.</li>
       </Steps>
 
       <IdInput
@@ -257,21 +291,22 @@ function EspnPanel() {
             placeholder="AEB…" type="password" check={s2 && s2.trim().length <= 20 ? { ok: false, text: 'That looks too short. Copy the whole value.' } : null} />
           <IdInput id="espn-swid" label={<>SWID <span className="font-normal text-faint">(looks like {'{1A2B3C4D-…}'})</span></>} value={swid} onChange={setSwid}
             placeholder="{XXXXXXXX-XXXX-XXXX-XXXX-XXXXXXXXXXXX}" check={swid && !swidOk ? { ok: false, text: "That isn't a SWID. It's 36 characters in braces." } : null} />
-          <p className="text-xs text-faint">These act like your ESPN sign-in. They're kept on this app's server, sent only to ESPN, and never shown again. Signing out of ESPN everywhere makes them stop working; just paste new ones.</p>
+          <p className="text-xs text-faint">These sign in to your ESPN account. They're kept on the server to re-sync your league and never shown again. Removing the league deletes them.</p>
+          <p className="text-xs text-faint">Stored on the server and only sent to ESPN. If they stop working, paste new ones.</p>
         </div>
       )}
       <button disabled={!canSync} onClick={sync}
         className="w-full rounded-xl px-4 py-2.5 text-sm font-bold text-white transition disabled:cursor-not-allowed disabled:opacity-50"
         style={{ background: '#d00' }}>
-        {state.busy ? 'Syncing… (reading the league and projecting the season)' : 'Sync ESPN league'}
+        {state.busy ? 'Syncing…' : 'Sync ESPN league'}
       </button>
       {state.error && <p className="rounded-xl bg-down/10 p-3 text-sm text-down">{state.error}</p>}
       {state.result && (
         <div className="rounded-xl bg-up/10 p-3 text-sm">
           <p className="font-semibold text-up">{state.result.created ? 'Connected' : 'Re-synced'} {state.result.name}: {state.result.teams} teams.</p>
-          {state.result.my_team_id == null && <p className="mt-1 text-muted">Pick your team at the top of My Team.</p>}
+          {state.result.my_team_id == null && <p className="mt-1 text-muted">Pick your team on My Team.</p>}
           {state.result.unsupported.length > 0 && <p className="mt-1 text-gold">Not scored yet: {state.result.unsupported.join(', ')}.</p>}
-          {state.result.unmapped_players > 0 && <p className="mt-1 text-muted">{state.result.unmapped_players} rostered player{state.result.unmapped_players === 1 ? '' : 's'} couldn't be matched (usually inactive or two-way players) and are left out.</p>}
+          {state.result.unmapped_players > 0 && <p className="mt-1 text-muted">{state.result.unmapped_players} rostered player{state.result.unmapped_players === 1 ? '' : 's'} couldn't be matched and are left out.</p>}
           {state.result.notes.map((n) => <p key={n} className="mt-1 text-muted">{n}</p>)}
           <Link to="/team" className="mt-2 inline-block font-bold text-accent">Open My Team →</Link>
         </div>
@@ -283,7 +318,7 @@ function EspnPanel() {
 function Soon({ color, children }: { color: string; children: React.ReactNode }) {
   return (
     <div className="rounded-xl border border-dashed p-3 text-sm text-ink/80" style={{ borderColor: `${color}88` }}>
-      <b>Not connected yet.</b> {children} Until then, set your scoring below (it takes a minute) and the rankings and trade values will match your league.
+      <b>Coming soon.</b> {children} For now, set your scoring by hand below.
     </div>
   )
 }
@@ -291,30 +326,85 @@ function Soon({ color, children }: { color: string; children: React.ReactNode })
 function YahooPanel({ color }: { color: string }) {
   return (
     <div className="space-y-4">
-      <Steps title="How connecting Yahoo will work">
-        <li>Yahoo uses a real sign-in: you'll press <b>Sign in with Yahoo</b>, approve <i>read-only Fantasy Sports</i> access, and pick which NBA leagues to sync. No cookies to copy.</li>
-        <li>Your league ID is the number in <Code>basketball.fantasysports.yahoo.com/nba/<b>123456</b></Code>.</li>
-        <li>To find your scoring now: your league → <i>League → Settings</i>. Copy the categories or point values into the editor below.</li>
+      <Steps title="Yahoo">
+        <li>You'll sign in with Yahoo and pick your leagues.</li>
+        <li>Your scoring is under <i>League → Settings</i> on Yahoo.</li>
       </Steps>
-      <Soon color={color}>The app owner first has to register a Yahoo developer app (developer.yahoo.com → My Apps → Create an App, Fantasy Sports: Read) so the sign-in has a client ID and secret.</Soon>
+      <Soon color={color}>{null}</Soon>
     </div>
   )
 }
 
 function SleeperPanel({ color }: { color: string }) {
+  const { adoptLeague } = useSettings()
   const [v, setV] = useState('')
+  const [choices, setChoices] = useState<{ username: string; leagues: SleeperLeagueChoice[] } | null>(null)
+  const [state, setState] = useState<{ busy: boolean; error: string | null; result: ImportResult | null }>({ busy: false, error: null, result: null })
   const parsed = parseSleeperInput(v)
+
+  const connect = async (leagueId: string, username?: string) => {
+    setState({ busy: true, error: null, result: null })
+    try {
+      const r = await importSleeperLeague(leagueId, username)
+      adoptLeague(r.league_id, r.my_team_id)
+      setChoices(null)
+      setState({ busy: false, error: null, result: r })
+    } catch (e) {
+      setState({ busy: false, error: errorMessage(e), result: null })
+    }
+  }
+  const go = async () => {
+    if (!parsed) return
+    if (parsed.kind === 'league') return connect(parsed.value)
+    setState({ busy: true, error: null, result: null })
+    try {
+      const c = await sleeperLookup(parsed.value)
+      if (c.leagues.length === 1) return connect(c.leagues[0].league_id, c.username)
+      setChoices(c)
+      setState({ busy: false, error: c.leagues.length ? null : `@${c.username} has no NBA leagues this season.`, result: null })
+    } catch (e) {
+      setState({ busy: false, error: errorMessage(e), result: null })
+    }
+  }
+
   return (
     <div className="space-y-4">
-      <Steps title="How connecting Sleeper will work">
-        <li>Sleeper leagues are readable without signing in. Enter your <b>username</b> to bring in all your NBA leagues, or one <b>league ID</b>.</li>
-        <li>League ID: in the Sleeper app open the league → <i>Settings</i> (gear) → <i>General</i>, or the number in <Code>sleeper.com/leagues/<b>1048…</b></Code>.</li>
+      <Steps title="Connect Sleeper">
+        <li>Enter your <b>username</b> or a <b>league ID</b>. No sign-in needed.</li>
+        <li>Lock-in leagues are supported. My Team shows when to lock a score.</li>
       </Steps>
       <IdInput
-        id="sleeper-input" label="Sleeper username or league ID" value={v} onChange={setV} placeholder="username or 1048…"
-        check={v ? (parsed ? { ok: true, text: parsed.kind === 'user' ? `All leagues for @${parsed.value}` : `League ID ${parsed.value}` } : { ok: false, text: "That isn't a Sleeper username or league ID" }) : null}
+        id="sleeper-input" label="Sleeper username or league ID" value={v} onChange={(x) => { setV(x); setChoices(null) }} placeholder="username or 1048…"
+        check={v ? (parsed ? { ok: true, text: parsed.kind === 'user' ? `Your NBA leagues, @${parsed.value}` : `League ID ${parsed.value}` } : { ok: false, text: "That isn't a Sleeper username or league ID" }) : null}
       />
-      <Soon color={color}>Sleeper import is next after ESPN.</Soon>
+      <button disabled={!parsed || state.busy} onClick={go}
+        className="w-full rounded-xl px-4 py-2.5 text-sm font-bold text-white transition disabled:cursor-not-allowed disabled:opacity-50"
+        style={{ background: color }}>
+        {state.busy ? 'Syncing…' : parsed?.kind === 'user' ? 'Find my leagues' : 'Sync Sleeper league'}
+      </button>
+      {choices && choices.leagues.length > 1 && (
+        <div className="space-y-2">
+          <div className="text-xs font-bold uppercase tracking-widest text-muted">Pick a league</div>
+          {choices.leagues.map((l) => (
+            <button key={l.league_id} disabled={state.busy} onClick={() => connect(l.league_id, choices.username)}
+              className="flex w-full items-center justify-between rounded-xl border border-line px-3.5 py-2.5 text-left text-sm hover:border-accent disabled:opacity-50">
+              <span className="font-semibold">{l.name ?? l.league_id}</span>
+              <span className="text-xs text-faint">{l.teams ? `${l.teams} teams · ` : ''}{l.lock_in ? 'lock-in' : 'every game counts'}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      {state.error && <p className="rounded-xl bg-down/10 p-3 text-sm text-down">{state.error}</p>}
+      {state.result && (
+        <div className="rounded-xl bg-up/10 p-3 text-sm">
+          <p className="font-semibold text-up">{state.result.created ? 'Connected' : 'Re-synced'} {state.result.name}: {state.result.teams} teams.</p>
+          {state.result.my_team_id == null && <p className="mt-1 text-muted">Pick your team on My Team.</p>}
+          {state.result.unsupported.length > 0 && <p className="mt-1 text-gold">Not scored yet: {state.result.unsupported.join(', ')}.</p>}
+          {state.result.unmapped_players > 0 && <p className="mt-1 text-muted">{state.result.unmapped_players} rostered player{state.result.unmapped_players === 1 ? '' : 's'} couldn't be matched and are left out.</p>}
+          {state.result.notes.map((n) => <p key={n} className="mt-1 text-muted">{n}</p>)}
+          <Link to="/team" className="mt-2 inline-block font-bold text-accent">Open My Team →</Link>
+        </div>
+      )}
     </div>
   )
 }
@@ -324,15 +414,14 @@ function FantraxPanel({ color }: { color: string }) {
   const leagueId = parseFantraxLeagueId(v)
   return (
     <div className="space-y-4">
-      <Steps title="How connecting Fantrax will work">
-        <li>Copy your league address: it looks like <Code>fantrax.com/fantasy/league/<b>abc123xyz</b>/home</Code>.</li>
-        <li>The league has to be public to read without a password: <i>Commissioner → League Setup → Misc → League is public</i>.</li>
+      <Steps title="Fantrax">
+        <li>Your league will need to be public.</li>
       </Steps>
       <IdInput
         id="fantrax-league" label="Fantrax league link or ID" value={v} onChange={setV} placeholder="fantrax.com/fantasy/league/…"
         check={v ? (leagueId ? { ok: true, text: `League ID ${leagueId}` } : { ok: false, text: 'No league ID found in that link' }) : null}
       />
-      <Soon color={color}>Fantrax import is planned.</Soon>
+      <Soon color={color}>{null}</Soon>
     </div>
   )
 }
@@ -374,7 +463,7 @@ function CatsEditor({ cats, onChange }: { cats: Cat[]; onChange: (c: Cat[]) => v
             </span>
           ))}
         </div>
-        <p className="mt-2 text-xs text-faint">Dashed categories unlock once live stats are connected. TO counts in reverse (fewer is better).</p>
+        <p className="mt-2 text-xs text-faint">Dashed: not available yet. TO: fewer is better.</p>
       </div>
     </div>
   )
@@ -423,7 +512,7 @@ const sameConfig = (a: { scoring: string; cats: string[]; weights: Record<string
 /** Save the current scoring as a named configuration, or load / delete one. Kept on the server under an anonymous
  * cookie, so they come back when you return in this browser. */
 function SavedConfigs() {
-  const { league, setLeague } = useSettings()
+  const { manualLeague: league, setLeague } = useSettings()
   const [list, setList] = useState<SavedConfig[] | null>(null)
   const [name, setName] = useState('')
   const [status, setStatus] = useState<{ kind: 'ok' | 'error'; text: string } | null>(null)
@@ -473,8 +562,8 @@ function SavedConfigs() {
   return (
     <Card className="space-y-4 p-5">
       <div>
-        <h2 className="font-display text-xl font-bold uppercase">Saved configurations</h2>
-        <p className="mt-1 text-sm text-muted">Save the scoring above to switch back to it later. Saved in this browser with a cookie, so they're here when you come back.</p>
+        <h2 className="font-display text-xl font-bold uppercase">Saved scoring</h2>
+        <p className="mt-1 text-sm text-muted">Save your scoring to switch back to it later.</p>
       </div>
 
       <div className="flex flex-col gap-2 sm:flex-row">

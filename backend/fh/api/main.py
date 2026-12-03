@@ -4,6 +4,7 @@ response carries data_as_of."""
 from __future__ import annotations
 
 import json
+import math
 from collections import OrderedDict
 from datetime import date, datetime, timezone
 from typing import Any, Literal
@@ -23,7 +24,11 @@ from ..engine.valuation import ALL_CATS, NINE_CAT, PTS_STATS, ValuationSettings,
 from ..ingest.jobs import mapping_coverage
 from ..ingest.recompute import value_inputs
 
-app = FastAPI(title="FantasyHoops API", version="0.2.0")
+from .security import install as install_security, public as _public
+
+# The interactive API docs list every endpoint: local only.
+app = FastAPI(title="FantasyHoops API", version="0.2.0",
+              **({"docs_url": None, "redoc_url": None, "openapi_url": None} if _public() else {}))
 
 
 @app.middleware("http")
@@ -35,6 +40,10 @@ async def admin_guard(request, call_next):  # noqa: ANN001
     if path.startswith("/api/admin") and path not in OPEN_PATHS and not is_admin(request):
         return JSONResponse({"detail": "admin only"}, status_code=401)
     return await call_next(request)
+
+
+# Added last so it runs first: proxy secret, rate limits, visitor (D79).
+install_security(app)
 
 # Frontend injury tags
 INJURY_TAG = {"out": "OUT", "doubtful": "GTD", "questionable": "GTD", "day_to_day": "GTD"}
@@ -74,10 +83,12 @@ def parse_settings(fmt: str, source: str, scoring: str, cats: str | None, weight
     w: dict[str, float] = {}
     if weights:
         try:
-            raw = json.loads(weights)
+            raw = json.loads(weights[:2000])
             w = {k: float(raw[k]) for k in PTS_STATS if k in raw}
-        except (ValueError, TypeError) as e:
-            raise HTTPException(422, f"weights must be a JSON object of numbers: {e}") from e
+        except (ValueError, TypeError, AttributeError) as e:
+            raise HTTPException(422, "weights must be a JSON object of numbers") from e
+        if any(not math.isfinite(v) or abs(v) > 1000 for v in w.values()):
+            raise HTTPException(422, "point values must be numbers between -1000 and 1000")
     if scoring == "points" and not any(w.values()):
         raise HTTPException(422, "points scoring needs non-zero weights")
     punted = tuple(c for c in (punt.split(",") if punt else ()) if c in ALL_CATS)
@@ -85,19 +96,42 @@ def parse_settings(fmt: str, source: str, scoring: str, cats: str | None, weight
 
 
 def settings_key(st: ValuationSettings) -> str:
-    return json.dumps([st.scoring, st.cats, sorted(st.weights.items()), st.format, st.source, st.punt])
+    return json.dumps([st.scoring, st.cats, sorted(st.weights.items()), st.format, st.source, st.punt, st.lock_in,
+                       st.num_teams, st.roster_spots])
+
+
+def resolve_settings(s: Session, league_id: int | None, fmt: str, source: str, scoring: str, cats: str | None,
+                     weights: str | None, punt: str | None) -> tuple[ValuationSettings, "League | None", dict[int, list[str]], str]:
+    """Scoring for a view: a league's own settings (its scoring, lock-in, teams, roster size and its platform's
+    positions); no league follows the viewer's League-page settings (ESPN points by default)."""
+    if league_id is None:
+        return parse_settings(fmt, source, scoring, cats, weights, punt), None, {}, ""
+    from .security import can_see
+    lg = s.get(League, league_id)
+    if lg is None or not can_see(lg):
+        raise HTTPException(404, "league not found")
+    parse_settings(fmt, source, "cats", None, None, None)  # validates format and source
+    from ..ingest.leagues import league_positions
+    pos = league_positions(lg)
+    return settings_of(lg).valuation_settings(fmt, source), lg, pos, (f"|pos{league_id}" if pos else "")
 
 
 # Valuation is cheap but not free; cache per (run, settings). Runs are immutable, so entries never go stale.
 _cache: "OrderedDict[tuple[int, str], tuple[list[Valued], dict[str, Any]]]" = OrderedDict()
 
 
-def valued_for(s: Session, run: ProjectionRun, st: ValuationSettings) -> tuple[list[Valued], dict[str, Any]]:
-    key = (run.run_id, settings_key(st))
+def valued_for(s: Session, run: ProjectionRun, st: ValuationSettings,
+               positions: dict[int, list[str]] | None = None, pos_tag: str = "") -> tuple[list[Valued], dict[str, Any]]:
+    """`positions`: a platform's own eligibility (synced leagues), for position ranks; `pos_tag` names it in the cache."""
+    key = (run.run_id, settings_key(st) + pos_tag)
     if key in _cache:
         _cache.move_to_end(key)
         return _cache[key]
-    result = value_players(value_inputs(s, run.run_id, run.as_of_date), st, load_config())
+    inputs = value_inputs(s, run.run_id, run.as_of_date)
+    if positions:
+        for i in inputs:
+            i.positions = positions.get(i.player_id) or i.positions
+    result = value_players(inputs, st, load_config())
     _cache[key] = result
     if len(_cache) > 256:
         _cache.popitem(last=False)
@@ -153,18 +187,11 @@ def rankings(
     s: Session = Depends(db),
 ) -> dict[str, Any]:
     owners: dict[int, int] = {}
-    if league_id is not None:
-        lg = s.get(League, league_id)
-        if lg is None:
-            raise HTTPException(404, "league not found")
-        st = settings_of(lg).valuation_settings(format, source)
-        if source not in load_config()["valuation"]["sources"]:
-            raise HTTPException(422, f"unknown value source {source!r}")
+    st, lg, pos, pos_tag = resolve_settings(s, league_id, format, source, scoring, cats, weights, punt)
+    if lg is not None:
         owners = {e.player_id: e.fantasy_team_id for e in s.scalars(select(RosterEntry).where(RosterEntry.league_id == league_id))}
-    else:
-        st = parse_settings(format, source, scoring, cats, weights, punt)
     run = current_run(s)
-    valued, vmeta = valued_for(s, run, st)
+    valued, vmeta = valued_for(s, run, st, pos, pos_tag)
     total_mode = mode == "total"
     remaining = team_games_left(s, run)
 
@@ -174,7 +201,7 @@ def rankings(
     # Value history from weekly "as of" runs, valued under these same settings.
     history: list[tuple[date, dict[int, float]]] = []
     for cr in checkpoint_runs(s, run.as_of_date):
-        cv, _ = valued_for(s, cr, st)
+        cv, _ = valued_for(s, cr, st, pos, pos_tag)
         history.append((cr.as_of_date, {v.player_id: shown(v) for v in cv}))
 
     players = {p.player_id: p for p in s.scalars(select(Player).where(Player.player_id.in_([v.player_id for v in valued])))}
@@ -190,7 +217,7 @@ def rankings(
         month_ago = [h[v.player_id] for d, h in history if (run.as_of_date - d).days >= 28 and v.player_id in h]
         base = month_ago[-1] if month_ago else (trend[0] if len(trend) > 1 else now)
         out.append({
-            "player": player_payload(p, pp, teams, s),
+            "player": player_payload(p, pp, teams, s, pos.get(p.player_id)),
             "value": now,
             "rank": v.rank_total if total_mode else v.rank_per_game,
             "posRank": v.pos_rank_total if total_mode else v.pos_rank,
@@ -246,7 +273,8 @@ def espn_id(s: Session, player_id: int) -> str | None:
     return _espn_ids.get(player_id)
 
 
-def player_payload(p: Player, pp: PlayerProjection, teams: dict[str, NbaTeam], s: Session | None = None) -> dict[str, Any]:
+def player_payload(p: Player, pp: PlayerProjection, teams: dict[str, NbaTeam], s: Session | None = None,
+                   pos: list[str] | None = None) -> dict[str, Any]:
     pg = pp.per_game
     team = teams.get(p.nba_team_id) if p.nba_team_id else None
     return {
@@ -255,7 +283,7 @@ def player_payload(p: Player, pp: PlayerProjection, teams: dict[str, NbaTeam], s
         "team": p.nba_team_id or "FA",
         "teamColor": f"#{team.color}" if team and team.color else None,
         "espnId": espn_id(s, p.player_id) if s is not None else None,
-        "pos": p.eligible or ["SF"],
+        "pos": pos or p.eligible or ["SF"],  # a synced league's platform positions when given
         "age": age_years(p.birthdate),
         "gp": pp.games_played,
         # Projected per-game line (what the value is built from)
@@ -420,6 +448,60 @@ def status_flag_action(flag_id: int, action: Literal["confirm", "dismiss"], body
     return {"id": f.id, "status": f.status, "override": applied}
 
 
+@app.get("/api/admin/news-adjustments")
+def news_adjustments(state: str = "open", s: Session = Depends(db)) -> dict[str, Any]:
+    """What the news agent changed (D68): active and pending first, then the recent history."""
+    from sqlalchemy import func as sqlfunc
+    from ..db import NewsAdjustment, NewsItem
+    q = select(NewsAdjustment).order_by(desc(NewsAdjustment.published_at), desc(NewsAdjustment.id))
+    if state == "open":
+        q = q.where(NewsAdjustment.state.in_(("active", "pending", "noted")))
+    elif state != "all":
+        q = q.where(NewsAdjustment.state == state)
+    rows = []
+    for a in s.scalars(q.limit(150)):
+        p = s.get(Player, a.player_id)
+        rows.append({"id": a.id, "player_id": str(a.player_id), "name": p.full_name if p else str(a.player_id),
+                     "team": p.nba_team_id if p else None, "kind": a.kind, "status": a.status,
+                     "expected_return": a.expected_return.isoformat() if a.expected_return else None,
+                     "minutes_cap": a.minutes_cap, "new_team": a.new_team, "confidence": a.confidence,
+                     "summary": a.summary, "headline": a.headline, "url": a.url, "source": a.source,
+                     "published_at": iso(a.published_at) if a.published_at else None, "state": a.state,
+                     "expires_at": iso(a.expires_at) if a.expires_at else None})
+    last = s.scalar(select(IngestionRun).where(IngestionRun.job == "news_agent").order_by(desc(IngestionRun.id)).limit(1))
+    return {"adjustments": rows, "items_read": s.scalar(select(sqlfunc.count(NewsItem.id))) or 0,
+            "last_run": {"at": iso(last.started_at), "status": last.status, "items": last.rows, "message": last.message} if last else None}
+
+
+@app.post("/api/admin/news-adjustments/{adj_id}/{action}")
+def news_adjustment_action(adj_id: int, action: Literal["confirm", "revert"], s: Session = Depends(db)) -> dict[str, Any]:
+    """Confirm a pending change (applies it) or revert one (projections go back to the feed's view)."""
+    from ..db import Event, NewsAdjustment
+    from ..ingest.news_agent import activate
+    a = s.get(NewsAdjustment, adj_id)
+    if a is None:
+        raise HTTPException(404, "adjustment not found")
+    now = datetime.now(timezone.utc)
+    if action == "confirm":
+        a.state = "active"
+        activate(s, a)
+    else:
+        was_active = a.state == "active"
+        a.state, a.resolved_at = "reverted", now
+        p = s.get(Player, a.player_id)
+        if was_active and p is not None and a.kind == "waived":
+            p.status = "active"  # a trade is undone by the next roster sync
+    s.add(Event(type="NEWS_ADJUSTMENT", payload={"id": a.id, "action": action}))
+    return {"id": a.id, "state": a.state}
+
+
+@app.post("/api/admin/news-agent/run")
+def news_agent_run(s: Session = Depends(db)) -> dict[str, Any]:
+    """Run the news agent now (it also runs on a schedule)."""
+    from ..ingest.news_agent import news_agent_job
+    return news_agent_job(s) or {"disabled": True}
+
+
 def clean_note(note: str | None) -> str | None:
     """An injury note without its attribution ("…, per Shams Charania of ESPN", "according to …"): no sources on the site."""
     if not note:
@@ -514,13 +596,14 @@ def season_averages(s: Session, player_ids: list[int], st: ValuationSettings) ->
 def value_breakdown(
     player_id: int,
     format: str = "redraft", source: str = "model", scoring: str = "cats", cats: str | None = None,
-    weights: str | None = None, mode: Literal["per_game", "total"] = "total", s: Session = Depends(db),
+    weights: str | None = None, mode: Literal["per_game", "total"] = "total", league_id: int | None = None,
+    s: Session = Depends(db),
 ) -> dict[str, Any]:
-    """Every step from box scores to the 12–100 value, under the caller's settings."""
-    st = parse_settings(format, source, scoring, cats, weights, None)
+    """Every step from box scores to the 12–100 value, under the caller's settings (or a real league's own)."""
+    st, _, pos, pos_tag = resolve_settings(s, league_id, format, source, scoring, cats, weights, None)
     run = current_run(s)
     cfg = load_config()
-    valued, vmeta = valued_for(s, run, st)
+    valued, vmeta = valued_for(s, run, st, pos, pos_tag)
     v = next((x for x in valued if x.player_id == player_id), None)
     pp = s.get(PlayerProjection, (run.run_id, player_id))
     if v is None or pp is None:

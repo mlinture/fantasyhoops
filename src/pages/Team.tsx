@@ -1,40 +1,27 @@
+import { RosterControls, arrange, metric, strongest, useRosterView } from '../components/RosterControls'
 import { Fragment, useEffect, useMemo, useState } from 'react'
 import { Link, useSearchParams } from 'react-router-dom'
 import { CAT_LABEL, type Cat, type Ranked } from '../lib/values'
 import { LOWER_IS_BETTER } from '../lib/league'
 import { useData, useRankings, useSettings } from '../lib/settings'
+import { cacheGet, cacheSet, useCachedFetch } from '../lib/cache'
 import { fmtCat } from '../lib/leagueData'
 import { heatFromPct, heatFromRank } from '../lib/colors'
 import {
   errorMessage, fetchActivity, fetchLiveMatchups, fetchPowerRankings, fetchTeamStrength, fetchWaivers, formatAsOf, resyncLeague, scoringQuery,
-  type ActivityItem, type Waivers, type WaiverRow, type LeagueDetail, type LiveMatchups, type PowerRankings,
-  type Record3, type TeamStrength,
+  type ActivityItem, type GameOpponent, type Waivers, type WaiverRow, type LeagueDetail, type LiveMatchups, type PowerRankings,
+  type DailyDay, type LeagueSource, type LockInRow, type Record3, type TeamStrength,
 } from '../lib/api'
 import { Avatar, Card, HeatLegend, InjuryTag, PosChips, SectionTitle, Segmented } from '../components/ui'
 import PlayerCard from '../components/PlayerCard'
 import { fmtFp, fmtFpSigned } from '../lib/format'
 
 /** Fetch something derived from the league; refetches when the league, team or underlying data changes. */
-function useLeagueFetch<T>(key: string | null, load: (signal: AbortSignal) => Promise<T>): { data: T | null; error: string | null } {
-  const [state, setState] = useState<{ key: string; data: T | null; error: string | null } | null>(null)
-  useEffect(() => {
-    if (!key) return
-    const ctl = new AbortController()
-    load(ctl.signal)
-      .then((data) => setState({ key, data, error: null }))
-      .catch((e: Error) => {
-        if (e.name !== 'AbortError') setState({ key, data: null, error: e.message })
-      })
-    return () => ctl.abort()
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [key])
-  return state?.key === key ? { data: state.data, error: state.error } : { data: null, error: null }
-}
-
 const ordinal = (n: number) => `${n}${['th', 'st', 'nd', 'rd'][(n % 100 >= 11 && n % 100 <= 13) || n % 10 > 3 ? 0 : n % 10]}`
 const oddsText = (p: number) => (p > 0.995 ? '>99%' : p < 0.005 ? '<1%' : pct(p))
 const rec = (r: Record3 | null | undefined) => (r ? `${r.w}-${r.l}${r.t ? `-${r.t}` : ''}` : '—')
 const pct = (x: number | null | undefined, digits = 0) => (x == null ? '—' : `${(x * 100).toFixed(digits)}%`)
+const platformName = (src?: LeagueSource | null) => (src?.platform === 'sleeper' ? 'Sleeper' : 'ESPN')
 const shortDate = (iso: string, opts: Intl.DateTimeFormatOptions = { month: 'short', day: 'numeric' }) =>
   new Date(`${iso}T12:00`).toLocaleDateString(undefined, opts)
 
@@ -48,6 +35,23 @@ const TABS = [
 ] as const
 type Tab = (typeof TABS)[number]['id']
 
+/** Before a league is imported: the tabs, grayed out, and the one thing to do. */
+function NoLeague() {
+  return (
+    <div>
+      <SectionTitle>My Team</SectionTitle>
+      <div className="mb-4 flex flex-wrap gap-1 opacity-40" aria-hidden>
+        {TABS.map((t) => <span key={t.id} className="cursor-not-allowed rounded-lg border border-line px-3 py-1.5 text-sm font-semibold text-muted">{t.label}</span>)}
+      </div>
+      <Card className="p-8 text-center">
+        <p className="font-semibold">Import your league to see your team.</p>
+        <p className="mt-1 text-sm text-muted">Matchups, waivers, standings and trades all need your league's rosters.</p>
+        <Link to="/league" className="mt-4 inline-block rounded-xl bg-accent px-4 py-2 text-sm font-bold text-black">Import a league</Link>
+      </Card>
+    </div>
+  )
+}
+
 export default function Team() {
   const { leagueDetail, leagues, leagueVersion } = useData()
   const { leagueId, myTeamId, league } = useSettings()
@@ -58,23 +62,18 @@ export default function Team() {
   const all = useRankings()
   const byId = useMemo(() => new Map(all.map((r) => [r.player.id, r])), [all])
 
-  const sq = scoringQuery(league) // the sample league follows your League-page scoring
-  const power = useLeagueFetch(leagueId ? `${leagueId}:${leagueVersion}:${sq}` : null, (sig) => fetchPowerRankings(leagueId!, sq, sig))
-  const strength = useLeagueFetch(leagueId && myTeamId ? `${leagueId}:${myTeamId}:${leagueVersion}:${sq}` : null, (sig) =>
-    fetchTeamStrength(leagueId!, myTeamId!, sq, sig),
-  )
-  // Waivers take a second or two: load them in the background so the tab (and the overview alert) are ready.
-  const waivers = useLeagueFetch(leagueId && myTeamId ? `w:${leagueId}:${myTeamId}:${leagueVersion}:${sq}` : null, (sig) =>
-    fetchWaivers(leagueId!, myTeamId!, sq, sig),
-  )
+  const sq = scoringQuery(league)
+  // Each panel shows its last copy at once (even after a reload) and refetches only when the projections, the rosters
+  // or the day change (D70).
+  const v = leagueVersion
+  const scope = (name: string) => (leagueId ? `${name}:${leagueId}:${name === 'power' ? '' : myTeamId}:${sq}` : null)
+  const power = useCachedFetch(v && leagueId ? `${scope('power')}:${v}` : null, scope('power'), (sig) => fetchPowerRankings(leagueId!, sq, sig))
+  const strength = useCachedFetch(v && leagueId && myTeamId ? `${scope('strength')}:${v}` : null, myTeamId ? scope('strength') : null,
+    (sig) => fetchTeamStrength(leagueId!, myTeamId!, sq, sig))
+  const waivers = useCachedFetch(v && leagueId && myTeamId ? `${scope('waivers')}:${v}` : null, myTeamId ? scope('waivers') : null,
+    (sig) => fetchWaivers(leagueId!, myTeamId!, sq, sig))
 
-  if (leagues && leagues.length === 0) {
-    return (
-      <div className="py-20 text-center text-muted">
-        No leagues yet. <Link to="/league" className="text-accent">Connect your ESPN league</Link>, or create the sample league with <code className="rounded bg-white/5 px-1.5 py-0.5">python -m fh.cli sample-league</code>.
-      </div>
-    )
-  }
+  if (leagues && leagues.length === 0) return <NoLeague />
   if (!leagueDetail || !myTeamId) return <p className="py-20 text-center text-muted">Loading league…</p>
   const open = (id: string) => setCard(id)
   const cardR = card ? byId.get(card) : undefined
@@ -111,6 +110,7 @@ export default function Team() {
         strength.data ? (
           <>
             <ThisWeek s={strength.data} detail={leagueDetail} />
+            {strength.data.lockin ? <LockInCard s={strength.data} onOpen={open} /> : <DailyCard s={strength.data} detail={leagueDetail} onOpen={open} />}
             <LeagueGrid s={strength.data} detail={leagueDetail} myTeamId={myTeamId} />
           </>
         ) : <Loading />
@@ -135,8 +135,7 @@ export default function Team() {
 const Loading = () => <Card className="p-8 text-center text-sm text-muted" aria-busy="true">Loading…</Card>
 
 function LeagueHeader({ detail }: { detail: LeagueDetail }) {
-  const { leagues } = useData()
-  const { leagueId, setLeagueId, myTeamId, setMyTeamId, reloadLeague } = useSettings()
+  const { myTeamId, setMyTeamId, reloadLeague } = useSettings()
   const [sync, setSync] = useState<{ busy: boolean; msg: string | null }>({ busy: false, msg: null })
   const st = detail.settings
   const src = detail.source
@@ -149,24 +148,15 @@ function LeagueHeader({ detail }: { detail: LeagueDetail }) {
       <SectionTitle
         sub={
           <>
-            {src && <span className="mr-1.5 rounded bg-[#d00] px-1.5 py-0.5 text-[10px] font-bold text-white">ESPN</span>}
+            {src && <span className="mr-1.5 rounded px-1.5 py-0.5 text-[10px] font-bold text-white" style={{ background: src.platform === 'sleeper' ? '#14b8a6' : '#d00' }}>{platformName(src)}</span>}
             {scoring} · {detail.num_teams} teams · {st.playoff_teams} make the playoffs
             {detail.current_week != null && ` · Week ${detail.current_week} of ${st.regular_season_weeks}`}
-            {detail.is_sample && (
-              <span className="mt-1 block text-xs text-faint">
-                Sample league: scored with your League Settings ({detail.scoring_type === 'points' ? 'points' : `${st.categories.length} categories`}). <Link to="/league" className="text-accent">Connect your ESPN league</Link> to see your own.
-              </span>
-            )}
           </>
         }
       >
         {detail.name}
       </SectionTitle>
       <div className="flex flex-wrap items-center gap-2">
-        {leagues && leagues.length > 1 && (
-          <Select label="League" value={leagueId ?? ''} onChange={(v) => setLeagueId(Number(v))}
-            options={leagues.map((l) => ({ value: l.league_id, label: l.name }))} />
-        )}
         <Select label="Your team" value={myTeamId ?? ''} onChange={(v) => setMyTeamId(Number(v))}
           options={detail.teams.map((t) => ({ value: t.team_id, label: t.name }))} />
         {src && (
@@ -299,6 +289,190 @@ function ThisWeek({ s, detail }: { s: TeamStrength; detail: LeagueDetail }) {
   )
 }
 
+// Day-by-day projections behind the weekly numbers (D70).
+const DAILY_STATS: { k: string; label: string }[] = [
+  { k: 'pts', label: 'PTS' }, { k: 'reb', label: 'REB' }, { k: 'ast', label: 'AST' }, { k: 'stl', label: 'STL' },
+  { k: 'blk', label: 'BLK' }, { k: 'fg3m', label: '3PM' }, { k: 'tov', label: 'TO' },
+]
+
+function DailyCard({ s, detail, onOpen }: { s: TeamStrength; detail: LeagueDetail; onOpen: (id: string) => void }) {
+  const days = s.daily?.me ?? []
+  const [day, setDay] = useState<string | null>(null)
+  const points = detail.scoring_type === 'points'
+  if (!s.daily || days.length === 0) return null
+  const cur = days.find((d) => d.date === day) ?? days[0]
+  const oppDay = s.daily.opp?.find((d) => d.date === cur.date) ?? null
+  const remaining = (list: DailyDay[] | null | undefined) => (list ?? []).reduce((a, d) => a + (d.fpts ?? 0), 0)
+  const soFar = s.daily.so_far
+  return (
+    <Card className="overflow-hidden">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 p-4 pb-2">
+        <h2 className="font-display text-xl font-bold uppercase">Day by day</h2>
+        <span className="text-xs text-faint">starters only</span>
+      </div>
+      {points && (
+        <div className="num grid gap-2 px-4 pb-2 text-xs text-muted sm:grid-cols-2">
+          {([['You', soFar.me, s.daily.me], [s.opponent?.name ?? 'Opponent', soFar.opp, s.daily.opp]] as const).map(([who, sf, list]) => (
+            <div key={who} className="rounded-lg bg-white/[0.03] px-3 py-2">
+              <b className="text-ink">{who}</b>: {sf ? <>{fmtFp(sf.fpts ?? 0)} scored + </> : null}{fmtFp(remaining(list))} projected
+              {' = '}<b className="text-ink">{fmtFp((sf?.fpts ?? 0) + remaining(list))}</b>
+            </div>
+          ))}
+        </div>
+      )}
+      <div className="scrollbar-none flex gap-1.5 overflow-x-auto px-4 pb-3">
+        {days.map((d) => {
+          const on = d.date === cur.date
+          const opp = s.daily?.opp?.find((x) => x.date === d.date)
+          return (
+            <button key={d.date} onClick={() => setDay(d.date)} aria-pressed={on}
+              className={`shrink-0 rounded-xl border px-3 py-1.5 text-left text-xs transition ${on ? 'border-accent bg-accent-soft' : 'border-line hover:border-muted'}`}>
+              <div className={`font-semibold ${on ? 'text-accent' : ''}`}>{shortDate(d.date, { weekday: 'short', month: 'short', day: 'numeric' })}</div>
+              <div className="num text-faint">
+                {points ? <>{fmtFp(d.fpts ?? 0)}{opp ? <> vs {fmtFp(opp.fpts ?? 0)}</> : null}</> : `${d.players.filter((p) => p.slot).length} starters`}
+              </div>
+            </button>
+          )
+        })}
+      </div>
+      <div className="grid gap-px bg-line/60 lg:grid-cols-2">
+        <DailyTeam title="You" d={cur} points={points} onOpen={onOpen} />
+        {oppDay && <DailyTeam title={s.opponent?.name ?? 'Opponent'} d={oppDay} points={points} onOpen={onOpen} />}
+      </div>
+    </Card>
+  )
+}
+
+// Lock-in weeks (D75): one game per player counts, so the week is a plan of when to lock each score.
+function LockInCard({ s, onOpen }: { s: TeamStrength; onOpen: (id: string) => void }) {
+  const li = s.lockin!
+  const total = (rows: LockInRow[] | null) => (rows ?? []).filter((r) => r.slot).reduce((a, r) => a + r.value, 0)
+  return (
+    <Card className="overflow-hidden">
+      <div className="flex flex-wrap items-baseline justify-between gap-2 p-4 pb-2">
+        <h2 className="font-display text-xl font-bold uppercase">Lock-in plan</h2>
+        <span className="text-xs text-faint">one game per player counts</span>
+      </div>
+      <div className="num grid gap-2 px-4 pb-3 text-xs text-muted sm:grid-cols-2">
+        {([['You', li.so_far.me, li.me], [s.opponent?.name ?? 'Opponent', li.so_far.opp, li.opp]] as const).map(([who, sf, rows]) => rows && (
+          <div key={who} className="rounded-lg bg-white/[0.03] px-3 py-2">
+            <b className="text-ink">{who}</b>: {sf ? <>{fmtFp(sf.fpts ?? 0)} now · </> : null}<b className="text-ink">{fmtFp(total(rows))}</b> by Sunday
+          </div>
+        ))}
+      </div>
+      <div className="grid gap-px bg-line/60 lg:grid-cols-2">
+        <LockInTeam title="You" rows={li.me} onOpen={onOpen} />
+        {li.opp && <LockInTeam title={s.opponent?.name ?? 'Opponent'} rows={li.opp} onOpen={onOpen} />}
+      </div>
+    </Card>
+  )
+}
+
+function lockAdvice(r: LockInRow): { text: string; tone: string } {
+  if (r.locked) return { text: `Locked ${fmtFp(r.current ?? 0)}`, tone: 'text-muted' }
+  if (r.lock_now) return { text: `Lock ${fmtFp(r.current ?? 0)} now`, tone: 'font-semibold text-up' }
+  if (!r.next) return { text: r.current != null ? `Final ${fmtFp(r.current)}` : 'No games left', tone: 'text-faint' }
+  const day = shortDate(r.next.date, { weekday: 'short' })
+  if (r.next.lock_at == null) return { text: `${day}: last game, counts as is`, tone: 'text-muted' }
+  return { text: `${day}: lock if ${fmtFp(Math.ceil(r.next.lock_at * 2) / 2)}+`, tone: 'text-ink' }
+}
+
+function LockInTeam({ title, rows, onOpen }: { title: string; rows: LockInRow[]; onOpen: (id: string) => void }) {
+  return (
+    <div className="bg-card">
+      <div className="flex items-baseline justify-between px-4 pt-3 pb-1">
+        <span className="font-semibold">{title}</span>
+        <span className="text-[10px] font-semibold uppercase tracking-wider text-muted">now · expected</span>
+      </div>
+      <table className="w-full text-sm">
+        <tbody>
+          {rows.map((r) => {
+            const a = lockAdvice(r)
+            return (
+              <tr key={r.player_id} onClick={() => onOpen(r.player_id)} className={`cursor-pointer border-t border-line/40 hover:bg-white/[0.03] ${r.slot ? '' : 'text-faint'}`}>
+                <td className="w-10 py-1.5 pl-4 text-[10px] font-bold text-muted">{r.slot ?? 'BN'}</td>
+                <td className="py-1.5 pr-2">
+                  <span className="font-semibold">{r.name}</span>
+                  <span className="ml-1.5 text-[11px] text-faint">
+                    {r.nba_team}{r.next?.opp && <> <Opponent o={r.next.opp} /></>}
+                    {r.next && r.next.p_play < 0.85 ? ` · ${Math.round(r.next.p_play * 100)}% to play` : ''}
+                  </span>
+                  <div className={`text-[11px] ${a.tone}`}>{a.text}</div>
+                </td>
+                <td className="num py-1.5 pr-2 text-right text-muted">{r.current != null ? fmtFp(r.current) : '–'}</td>
+                <td className="num py-1.5 pr-4 text-right font-semibold">{fmtFp(r.value)}</td>
+              </tr>
+            )
+          })}
+        </tbody>
+      </table>
+    </div>
+  )
+}
+
+/** "vs BOS" (home) / "@ BOS" (away). */
+function Opponent({ o }: { o: GameOpponent }) {
+  return <span>{o.home ? 'vs' : '@'} {o.team}</span>
+}
+
+function DailyTeam({ title, d, points, onOpen }: { title: string; d: DailyDay; points: boolean; onOpen: (id: string) => void }) {
+  const starters = d.players.filter((p) => p.slot)
+  const bench = d.players.filter((p) => !p.slot)
+  const line = (st: Record<string, number>) => (st.fga ? `${((st.fgm / st.fga) * 100).toFixed(0)}% FG` : '')
+  const row = (p: DailyDay['players'][number], benched: boolean) => (
+    <tr key={p.player_id} onClick={() => onOpen(p.player_id)} className={`cursor-pointer border-t border-line/40 hover:bg-white/[0.03] ${benched ? 'text-faint' : ''}`}>
+      <td className="w-10 py-1.5 pl-4 text-[10px] font-bold text-muted">{p.slot ?? 'BN'}</td>
+      <td className="py-1.5 pr-2">
+        <span className="font-semibold">{p.name}</span>
+        <span className="ml-1.5 text-[11px] text-faint">{p.nba_team}{p.opp && <> <Opponent o={p.opp} /></>}{p.p_play < 0.85 ? ` · ${Math.round(p.p_play * 100)}% to play` : ''}</span>
+      </td>
+      {points ? (
+        <td className="num py-1.5 pr-4 text-right font-semibold">{fmtFp(p.fpts ?? 0)}</td>
+      ) : (
+        <>
+          {DAILY_STATS.map((c) => <td key={c.k} className="num px-1 py-1.5 text-right">{p.stats[c.k].toFixed(1)}</td>)}
+          <td className="num py-1.5 pr-4 text-right text-muted">{line(p.stats)}</td>
+        </>
+      )}
+    </tr>
+  )
+  return (
+    <div className="bg-card">
+      <div className="flex items-baseline justify-between px-4 pt-3 pb-1">
+        <span className="font-semibold">{title}</span>
+        <span className="num text-xs text-muted">
+          {points ? <><b className="text-ink">{fmtFp(d.fpts ?? 0)}</b> projected</> : DAILY_STATS.slice(0, 3).map((c) => `${d.totals[c.k].toFixed(1)} ${c.label}`).join(' · ')}
+        </span>
+      </div>
+      <div className="scrollbar-none overflow-x-auto">
+        <table className={`w-full text-sm ${points ? '' : 'min-w-[560px]'}`}>
+          {!points && (
+            <thead>
+              <tr className="text-[10px] text-muted">
+                <th /><th />
+                {DAILY_STATS.map((c) => <th key={c.k} className="px-1 py-1 text-right font-semibold">{c.label}</th>)}
+                <th className="pr-4 text-right font-semibold">FG%</th>
+              </tr>
+            </thead>
+          )}
+          <tbody>
+            {starters.map((p) => row(p, false))}
+            {!points && starters.length > 0 && (
+              <tr className="border-t border-line text-xs font-semibold">
+                <td className="pl-4" /><td className="py-1.5">Starters</td>
+                {DAILY_STATS.map((c) => <td key={c.k} className="num px-1 text-right">{d.totals[c.k].toFixed(1)}</td>)}
+                <td className="num pr-4 text-right">{line(d.totals)}</td>
+              </tr>
+            )}
+            {bench.map((p) => row(p, true))}
+            {d.players.length === 0 && <tr><td colSpan={10} className="px-4 py-3 text-xs text-faint">No games.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  )
+}
+
 function PowerTable({ p, myTeamId }: { p: PowerRankings; myTeamId: number }) {
   const cats = p.scoring_type !== 'points' && p.matchup_format === 'each_category'
   const [openRow, setOpenRow] = useState<number | null>(null)
@@ -307,8 +481,7 @@ function PowerTable({ p, myTeamId }: { p: PowerRankings; myTeamId: number }) {
       <div className="flex flex-wrap items-baseline justify-between gap-2 p-4 pb-2">
         <h2 className="font-display text-xl font-bold uppercase">Power rankings</h2>
         <span className="text-xs text-faint">
-          Blend: record {pct(p.weights.record)} · all-play {pct(p.weights.all_play)} · projected {pct(p.weights.projected)}
-          {' · '}playoff odds from {p.sims.toLocaleString()} simulated seasons · tap a team for its breakdown
+          Tap a team for its breakdown
         </span>
       </div>
       <div className="scrollbar-none overflow-x-auto">
@@ -319,7 +492,7 @@ function PowerTable({ p, myTeamId }: { p: PowerRankings; myTeamId: number }) {
               <th className="px-2 py-2 text-left font-semibold">Team</th>
               <th className="px-2 py-2 text-right font-semibold">Record</th>
               <th className="px-2 py-2 text-right font-semibold" title="Record if you'd played every team every week">All-play</th>
-              <th className="px-2 py-2 text-right font-semibold" title="Projected matchups won against the rest of the league, rest of season">
+              <th className="px-2 py-2 text-right font-semibold" title="Projected win % vs. the league, rest of season">
                 {cats ? 'Proj. cats/wk' : 'Proj. win %'}
               </th>
               <th className="px-2 py-2 text-right font-semibold">Playoffs</th>
@@ -427,57 +600,74 @@ function RosterCard({ detail, myTeamId, strength, onOpen }: { detail: LeagueDeta
   const team = detail.teams.find((t) => t.team_id === myTeamId)
   const slots = strength?.lineup.slots ?? {}
   const starts = strength?.lineup.expected_starts ?? {}
-  const entries = (team?.roster ?? [])
-    .map((e) => ({ ...e, r: byId.get(e.player_id) }))
-    .sort((a, b) => (slots[b.player_id] ? 1 : 0) - (slots[a.player_id] ? 1 : 0) || (b.r?.value ?? 0) - (a.r?.value ?? 0))
+  const points = detail.scoring_type === 'points'
+  const cats = (detail.settings.categories ?? []).filter((c): c is Cat => c in CAT_LABEL)
+  const [view, setView] = useRosterView(points, cats)
+  const items = (team?.roster ?? []).map((e) => ({ ...e, r: byId.get(e.player_id), starts: starts[e.player_id] }))
+  const groups = arrange(items, view, cats)
   const day = strength?.lineup.day
   return (
     <Card className="p-4">
       <div className="mb-2 flex flex-wrap items-baseline justify-between gap-2">
         <h2 className="font-display text-xl font-bold uppercase">Roster</h2>
-        {day && <span className="text-xs text-faint">{detail.source ? <><b className="text-[#ff6b6b]">Red</b>: your ESPN lineup · <b className="text-accent">orange</b>: our </> : 'Our '}best lineup for {shortDate(day, { weekday: 'short', month: 'short', day: 'numeric' })} · starts left this week</span>}
+        {day && <span className="text-xs text-faint">{detail.source ? <><b className="text-[#ff6b6b]">Red</b>: your {platformName(detail.source)} lineup · <b className="text-accent">orange</b>: best </> : 'Best '}lineup for {shortDate(day, { weekday: 'short', month: 'short', day: 'numeric' })}</span>}
       </div>
-      <div className="divide-y divide-line/60">
-        {entries.map(({ player_id, slot, platform_slot, r }) => (
-          <RosterRow key={player_id} id={player_id} r={r} lineupSlot={slots[player_id]} platformSlot={platform_slot} ir={slot === 'IR'} starts={starts[player_id]} onOpen={onOpen} />
-        ))}
-      </div>
+      <div className="mb-2"><RosterControls view={view} onChange={setView} points={points} cats={cats} /></div>
+      {groups.map((g) => (
+        <div key={g.label || 'all'}>
+          {g.label && <div className="mt-3 border-b border-line/60 pb-1 text-[11px] font-bold uppercase tracking-wide text-faint">{g.label} · {g.items.length}</div>}
+          <div className="divide-y divide-line/60">
+            {g.items.map(({ player_id, slot, platform_slot, r, starts: st }) => (
+              <RosterRow key={player_id} id={player_id} r={r} lineupSlot={slots[player_id]} platformSlot={platform_slot} ir={slot === 'IR'} starts={st}
+                metric={metric({ player_id, r }, view, cats)} best={points ? [] : strongest(r, cats)} onOpen={onOpen} />
+            ))}
+          </div>
+        </div>
+      ))}
     </Card>
   )
 }
 
-function RosterRow({ id, r, lineupSlot, platformSlot, ir, starts, onOpen }: {
-  id: string; r?: Ranked; lineupSlot?: string; platformSlot?: string | null; ir: boolean; starts?: number; onOpen: (id: string) => void
+function RosterRow({ id, r, lineupSlot, platformSlot, ir, starts, metric: m, best, onOpen }: {
+  id: string; r?: Ranked; lineupSlot?: string; platformSlot?: string | null; ir: boolean; starts?: number
+  metric: { text: string; title: string }; best: Cat[]; onOpen: (id: string) => void
 }) {
   const badge = ir ? 'IR' : lineupSlot ?? 'BN'
   const espn = platformSlot ? (platformSlot === 'BENCH' ? 'BN' : platformSlot === 'UTIL' ? 'UT' : platformSlot) : null
   return (
     <button onClick={() => onOpen(id)} className="flex w-full items-center gap-3 py-2.5 text-left hover:bg-white/[0.02]">
-      {espn && <span title="Slot in your ESPN lineup today" className={`w-11 shrink-0 rounded-md py-1 text-center text-[10px] font-bold ${espn !== 'BN' && espn !== 'IR' ? 'bg-[#d00]/20 text-[#ff6b6b]' : 'bg-white/5 text-faint'}`}>{espn}</span>}
-      <span title="Our best lineup for the next game day" className={`w-11 shrink-0 rounded-md py-1 text-center text-[10px] font-bold ${lineupSlot ? 'bg-accent-soft text-accent' : 'bg-white/5 text-faint'}`}>{badge}</span>
+      {espn && <span title="Your lineup today" className={`w-11 shrink-0 rounded-md py-1 text-center text-[10px] font-bold ${espn !== 'BN' && espn !== 'IR' ? 'bg-[#d00]/20 text-[#ff6b6b]' : 'bg-white/5 text-faint'}`}>{espn}</span>}
+      <span title="Best lineup for the next game day" className={`w-11 shrink-0 rounded-md py-1 text-center text-[10px] font-bold ${lineupSlot ? 'bg-accent-soft text-accent' : 'bg-white/5 text-faint'}`}>{badge}</span>
       {r ? <Avatar player={r.player} size={34} /> : <span className="size-[34px] shrink-0 rounded-full bg-white/5" />}
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
           <span className="truncate font-semibold">{r?.player.name ?? 'Unranked player'}</span>
           {r && <InjuryTag player={r.player} />}
         </div>
-        {r && <div className="flex items-center gap-1.5 text-xs text-muted"><PosChips r={r} /> {r.player.team}</div>}
+        {r && (
+          <div className="flex flex-wrap items-center gap-1.5 text-xs text-muted">
+            <PosChips r={r} /> {r.player.team}
+            {best.map((c) => <span key={c} title="Strongest categories" className="rounded bg-up/10 px-1 text-[10px] font-bold text-up">{CAT_LABEL[c]}</span>)}
+          </div>
+        )}
       </div>
       <span className="num hidden w-20 text-right text-xs text-muted sm:inline">{starts != null ? `${starts.toFixed(1)} starts` : ''}</span>
-      <span className="num w-14 text-right font-display text-xl font-bold">{r ? r.value.toFixed(1) : '—'}</span>
+      <span title={m.title} className="num w-14 text-right font-display text-xl font-bold">{m.text}</span>
     </button>
   )
 }
 
 /** This week's real totals so far (completed days + today's live and final box scores), refreshed every minute. */
 function LiveCard({ leagueId, myTeamId, sq }: { leagueId: number; myTeamId: number; sq: string }) {
-  const [live, setLive] = useState<LiveMatchups | null>(null)
+  const liveKey = `live:${leagueId}:${sq}`
+  const [live, setLive] = useState<LiveMatchups | null>(() => cacheGet<LiveMatchups>(liveKey))
   useEffect(() => {
     let ctl = new AbortController()
     const load = () => {
+      if (document.visibilityState !== 'visible') return
       ctl.abort()
       ctl = new AbortController()
-      fetchLiveMatchups(leagueId, sq, ctl.signal).then(setLive).catch(() => {})
+      fetchLiveMatchups(leagueId, sq, ctl.signal).then((l) => { setLive(l); cacheSet(liveKey, l, false) }).catch(() => {})
     }
     load()
     const t = setInterval(load, 60_000)
@@ -485,7 +675,7 @@ function LiveCard({ leagueId, myTeamId, sq }: { leagueId: number; myTeamId: numb
       clearInterval(t)
       ctl.abort()
     }
-  }, [leagueId, sq])
+  }, [leagueId, sq, liveKey])
   const m = live?.matchups.find((x) => x.a.team_id === myTeamId || x.b.team_id === myTeamId)
   if (!live || !m) return null
   const mine = m.a.team_id === myTeamId ? m.a : m.b
@@ -499,7 +689,7 @@ function LiveCard({ leagueId, myTeamId, sq }: { leagueId: number; myTeamId: numb
           This week so far · <span className={lead.a > lead.b ? 'text-up' : lead.a < lead.b ? 'text-down' : 'text-gold'}>{lead.a}–{lead.b}{lead.ties ? `–${lead.ties}` : ''}</span>
         </h2>
         <span className="text-xs text-faint">
-          real stats incl. today's games · {mine.now.games} vs {opp.now.games} games played{live.data_as_of ? ` · ${formatAsOf(live.data_as_of)}` : ''}
+          {mine.now.games} vs {opp.now.games} games played{live.data_as_of ? ` · ${formatAsOf(live.data_as_of)}` : ''}
         </span>
       </div>
       <div className="scrollbar-none overflow-x-auto">
@@ -562,7 +752,7 @@ function StandingsCard({ p, myTeamId, compact, onMore }: { p: PowerRankings; myT
       <div className="flex flex-wrap items-baseline justify-between gap-2 p-4 pb-2">
         <h2 className="font-display text-xl font-bold uppercase">Standings</h2>
         <span className="text-xs text-faint">
-          {official ? 'from ESPN' : 'from completed weeks'}{cats ? ' · records count category wins' : ''} · top {p.playoff_teams} make the playoffs
+          {official ? `from ${platformName(p.source)}` : 'from completed weeks'}{cats ? ' · records count category wins' : ''} · top {p.playoff_teams} make the playoffs
         </span>
       </div>
       <div className="scrollbar-none overflow-x-auto">
@@ -615,7 +805,7 @@ function StandingsCard({ p, myTeamId, compact, onMore }: { p: PowerRankings; myT
       </div>
       {compact && onMore && (
         <button onClick={onMore} className="w-full border-t border-line/60 py-2.5 text-sm font-semibold text-accent hover:bg-white/[0.02]">
-          Full standings, power rankings and how they're calculated →
+          Full standings →
         </button>
       )}
     </Card>
@@ -628,36 +818,20 @@ function HowCalculated({ p }: { p: PowerRankings }) {
   const ramping = full.record > 0 && w.record < full.record - 0.001
   const cats = p.scoring_type !== 'points' && p.matchup_format === 'each_category'
   return (
-    <Card className="space-y-4 p-5 text-sm leading-relaxed">
-      <h2 className="font-display text-xl font-bold uppercase">How these are calculated</h2>
-      <div>
-        <h3 className="font-bold">Power rankings</h3>
-        <p className="mt-1 text-ink/85">Each team gets a score from three ingredients, each on a 0–100% scale:</p>
-        <div className="num my-3 rounded-xl bg-white/[0.03] p-3 text-center font-mono text-[13px]">
-          power = {pct(w.record)} × record + {pct(w.all_play)} × all-play + {pct(w.projected)} × projected
-        </div>
-        <ul className="list-disc space-y-1.5 pl-5 text-ink/85">
-          <li><b>Record</b>: your win percentage so far{cats ? ', counting every category won, lost or tied' : ''} (ties count half).</li>
-          <li><b>All-play</b>: the record you'd have if you'd played <i>every</i> team every completed week. It strips out schedule luck, which a real record can't.</li>
-          <li><b>Projected</b>: looking forward. For every remaining week we build each roster's best daily lineup from player projections (injuries and return dates included), then compute the chance you'd beat each other team{cats ? ' in each category' : ''}. Averaged over the rest of the season.</li>
-        </ul>
-        <p className="mt-2 text-ink/85">
-          {ramping
-            ? <>Early on, results say little, so record and all-play start at zero and grow until the midpoint of the season ({Math.round((p.regular_season_weeks ?? 20) / 2)} weeks), up to {pct(full.record)} and {pct(full.all_play)}. Right now they're at {pct(w.record)} and {pct(w.all_play)}, and projections carry the rest.</>
-            : <>These are the full-season weights: record {pct(full.record)}, all-play {pct(full.all_play)}, projected {pct(full.projected)}.</>}
-          {' '}Tap a team in the power rankings to see its three ingredients.
-        </p>
-      </div>
-      <div>
-        <h3 className="font-bold">Playoff odds</h3>
-        <ol className="mt-1 list-decimal space-y-1.5 pl-5 text-ink/85">
-          <li>Start from the current standings{p.source ? ' (from ESPN)' : ''}.</li>
-          <li>For every remaining matchup on the schedule, each team's week is a range, not a single number: the average comes from projected lineups, the spread from how much those players' stats vary game to game.</li>
-          <li>Play out the rest of the season {p.sims.toLocaleString()} times, drawing every week at random from those ranges. Each simulated season also gives every team one random up- or down-swing ({pct(p.strength_sd_share ?? 0.07)} of its weekly output) that lasts all season: the injuries, trades and role changes no projection sees coming. Without it, odds would be far too confident.</li>
-          <li>Rank each simulated final table by record (points for breaks ties) and see who finishes in the top {p.playoff_teams}.</li>
-          <li><b>Playoff odds</b> = the share of seasons a team made it. <b>Projected seed</b> = its average finish.</li>
-        </ol>
-      </div>
+    <Card className="space-y-3 p-5 text-sm leading-relaxed">
+      <h2 className="font-display text-xl font-bold uppercase">How it works</h2>
+      <p className="text-ink/85">
+        <b>Power</b> = {pct(w.record)} record + {pct(w.all_play)} all-play + {pct(w.projected)} projected.
+        {ramping && <> Record and all-play count for more as the season goes on (up to {pct(full.record)} and {pct(full.all_play)} at week {Math.round((p.regular_season_weeks ?? 20) / 2)}).</>}
+      </p>
+      <ul className="list-disc space-y-1 pl-5 text-ink/85">
+        <li><b>Record</b>: win % so far{cats ? ' by category' : ''}.</li>
+        <li><b>All-play</b>: your record if you played every team every week. Takes out schedule luck.</li>
+        <li><b>Projected</b>: your odds of beating each team in the weeks left.</li>
+      </ul>
+      <p className="text-ink/85">
+        <b>Playoff odds</b>: the rest of the season played out {p.sims.toLocaleString()} times. Odds are how often a team finishes top {p.playoff_teams}; seed is where it finishes on average.
+      </p>
     </Card>
   )
 }
@@ -716,7 +890,7 @@ function WaiverAlert({ w, loading, byId, onOpen, onMore }: { w: Waivers | null; 
 
 function WaiversTab({ w, error, byId, onOpen }: { w: Waivers | null; error: string | null; byId: Map<string, Ranked>; onOpen: (id: string) => void }) {
   if (error) return <Card className="p-5 text-sm text-down">Couldn't load waiver suggestions: {error}</Card>
-  if (!w) return <Card className="p-8 text-center text-sm text-muted" aria-busy="true">Testing free agents against your roster for this week and the rest of the season…</Card>
+  if (!w) return <Card className="p-8 text-center text-sm text-muted" aria-busy="true">Loading waivers…</Card>
   if (!w.week) return <Card className="p-5 text-sm text-muted">The regular season is over.</Card>
   const range = `${shortDate(w.week.start)} – ${shortDate(w.week.end)}`
   const noAdds = w.adds?.left_this_week === 0
@@ -729,31 +903,29 @@ function WaiversTab({ w, error, byId, onOpen }: { w: Waivers | null; error: stri
             {w.ir_moves.map((x, i) => (
               <span key={x.player_id}>{i > 0 && ', '}<b className="text-ink">{x.name}</b>{x.return ? ` (out until ${shortDate(x.return)})` : ' (out)'}</span>
             ))}{' '}
-            {w.ir_moves.length === 1 ? 'is' : 'are'} Out and your league has a free IR spot: move to IR
-            to open a roster spot without dropping anyone. Injured players who come back this season aren't suggested as drops for a one-week stream.
+            {w.ir_moves.length === 1 ? 'is' : 'are'} out and you have an open IR spot. Move {w.ir_moves.length === 1 ? 'them' : 'them'} to IR to free a roster spot.
           </p>
         </Card>
       )}
       {w.adds && (
         <Card className={`flex flex-wrap items-center justify-between gap-2 p-4 ${noAdds ? 'border-down/40' : ''}`}>
           <div>
-            <div className="text-xs font-bold uppercase tracking-widest text-muted">Your pickups (league rules)</div>
+            <div className="text-xs font-bold uppercase tracking-widest text-muted">Pickups</div>
             <div className={`mt-0.5 text-sm font-semibold ${noAdds ? 'text-down' : ''}`}>{w.adds.text}</div>
           </div>
           <div className="text-right text-xs text-faint">
-            {w.adds.type === 'WAIVERS_TRADITIONAL' ? `Waivers: dropped players clear in ${w.adds.waiver_hours ?? 24}h` : w.adds.type?.replace(/_/g, ' ').toLowerCase()}
-            {w.adds.as_of && <div>as of the last sync, {formatAsOf(w.adds.as_of)}</div>}
+            {w.adds.type === 'WAIVERS_TRADITIONAL' ? `${w.adds.waiver_hours ?? 24}h waivers` : w.adds.type?.replace(/_/g, ' ').toLowerCase()}
+            {w.adds.as_of && <div>as of {formatAsOf(w.adds.as_of)}</div>}
           </div>
         </Card>
       )}
       {w.drops.length > 0 && (
         <Card className="border-gold/40 p-4">
-          <h2 className="font-display text-xl font-bold uppercase">Drop candidates on your team</h2>
-          <p className="mb-3 text-xs text-faint">Players a free agent beats, for the rest of the season or for this week's schedule.</p>
+          <h2 className="mb-2 font-display text-xl font-bold uppercase">Consider dropping</h2>
           <div className="divide-y divide-line/60">
             {w.drops.map((d) => (
               <div key={d.player_id} className="flex flex-col gap-2 py-3 sm:flex-row sm:items-center">
-                <div className="sm:w-64"><PlayerChip id={d.player_id} name={d.name} byId={byId} onOpen={onOpen} sub={<> · {d.games_this_week} games left this week</>} /></div>
+                <div className="sm:w-64"><PlayerChip id={d.player_id} name={d.name} byId={byId} onOpen={onOpen} sub={<> · {d.games_this_week} {d.games_this_week === 1 ? 'game' : 'games'} left</>} /></div>
                 <ul className="flex-1 space-y-0.5 text-sm text-muted">{d.why.map((y) => <li key={y}>{y}</li>)}</ul>
               </div>
             ))}
@@ -764,7 +936,7 @@ function WaiversTab({ w, error, byId, onOpen }: { w: Waivers | null; error: stri
       <Card className="overflow-hidden">
         <div className="p-4 pb-2">
           <h2 className="font-display text-xl font-bold uppercase">Best pickups</h2>
-          <p className="text-xs text-faint">Rest of season. Ranked by value over the player you'd drop, plus minutes trend, injured teammates and league-wide add/drop activity.</p>
+          <p className="text-xs text-faint">Rest of season</p>
         </div>
         <div className="divide-y divide-line/60">
           {w.pickups.length === 0 && <p className="px-4 pb-4 text-sm text-muted">No free agent beats your roster right now.</p>}
@@ -775,18 +947,15 @@ function WaiversTab({ w, error, byId, onOpen }: { w: Waivers | null; error: stri
       <Card className="overflow-hidden">
         <div className="p-4 pb-2">
           <h2 className="font-display text-xl font-bold uppercase">Streamers for week {w.week.number}</h2>
-          <p className="text-xs text-faint">{range} · {w.week.days_left} days left{w.opponent ? ` · vs ${w.opponent}` : ''}. Gain = your projected {w.unit === 'fantasy points' ? 'fantasy points' : 'categories won'} this week with the swap, lineups re-optimized day by day.</p>
+          <p className="text-xs text-faint">{range} · {w.week.days_left} days left{w.opponent ? ` · vs ${w.opponent}` : ''}</p>
         </div>
         <div className="divide-y divide-line/60">
-          {w.streamers.length === 0 && <p className="px-4 pb-4 text-sm text-muted">{noAdds ? "You've used every pickup your league allows this week. These suggestions return when your limit resets." : 'No stream beats your current roster this week by a meaningful margin.'}</p>}
+          {w.streamers.length === 0 && <p className="px-4 pb-4 text-sm text-muted">{noAdds ? 'No pickups left this week.' : 'No stream is worth it this week.'}</p>}
           {w.streamers.map((x, i) => <WaiverItem key={x.player_id} x={x} w={w} rank={i + 1} byId={byId} onOpen={onOpen} stream />)}
         </div>
       </Card>
 
-      <p className="px-1 text-xs text-faint">
-        Every swap is tested by the same team model as trades and matchups.
-        {!w.sentiment_available && ' Add/drop activity was unavailable just now, so it is left out.'}
-      </p>
+      {!w.sentiment_available && <p className="px-1 text-xs text-faint">Add/drop trends unavailable right now.</p>}
     </div>
   )
 }
@@ -802,18 +971,35 @@ function WaiverItem({ x, w, rank, byId, onOpen, stream }: { x: WaiverRow; w: Wai
       </div>
       <div className="min-w-0 flex-1">
         <div className="flex flex-wrap gap-1.5 text-[11px] font-semibold">
-          <Pill tone={stream ? 'up' : undefined}>{x.games_this_week} games this week</Pill>
+          <Pill tone={stream ? 'up' : undefined}>{x.games_this_week} {x.games_this_week === 1 ? 'game' : 'games'}</Pill>
           <Pill tone={x.week_gain > 0 ? 'up' : x.week_gain < 0 ? 'down' : undefined}>{gainText(w, x.week_gain)} this week</Pill>
           {!stream && <Pill tone={x.ros_gain > 0 ? 'up' : 'down'}>{x.ros_gain >= 0 ? '+' : ''}{x.ros_gain.toFixed(0)} value</Pill>}
           {trend != null && Math.abs(trend) >= 2 && <Pill tone={trend > 0 ? 'up' : 'down'}>{trend > 0 ? '▲' : '▼'} {s.min_recent!.toFixed(0)} min last 5</Pill>}
           {s.owned != null && <Pill tone={(s.owned_change ?? 0) >= 2 ? 'up' : (s.owned_change ?? 0) <= -3 ? 'down' : undefined}>{s.owned.toFixed(0)}% owned{s.owned_change ? ` (${s.owned_change > 0 ? '+' : ''}${s.owned_change.toFixed(1)})` : ''}</Pill>}
         </div>
+        {stream && x.next_game && <NextGame g={x.next_game} points={w.unit === 'fantasy points'} />}
         <ul className="mt-1.5 space-y-0.5 text-xs text-muted">{x.reasons.map((y) => <li key={y}>{y}</li>)}</ul>
       </div>
       <div className="shrink-0 text-xs sm:w-40 sm:text-right">
         <div className="font-bold uppercase tracking-widest text-faint">Drop</div>
         <button onClick={() => onOpen(x.drop.player_id)} className="font-semibold hover:text-accent">{x.drop.name}</button>
-        <div className="text-faint">value {x.drop.value.toFixed(0)} · {x.drop.games_this_week} games</div>
+        <div className="text-faint">value {x.drop.value.toFixed(0)} · {x.drop.games_this_week} {x.drop.games_this_week === 1 ? 'game' : 'games'}</div>
+      </div>
+    </div>
+  )
+}
+
+/** A streamer's next game: date, chance to play, projected fantasy points and stat line. */
+function NextGame({ g, points }: { g: NonNullable<WaiverRow['next_game']>; points: boolean }) {
+  const fg = g.stats.fga > 0 ? `${((g.stats.fgm / g.stats.fga) * 100).toFixed(0)}% FG` : null
+  return (
+    <div className="mt-2 rounded-lg bg-white/[0.03] px-2.5 py-1.5 text-xs">
+      <span className="font-semibold text-ink">Next game {shortDate(g.date, { weekday: 'short', month: 'short', day: 'numeric' })}</span>
+      {g.opp && <span className="text-muted"> <Opponent o={g.opp} /></span>}
+      {g.p_play < 0.97 && <span className="text-faint"> · {(g.p_play * 100).toFixed(0)}% to play</span>}
+      {points && g.fpts != null && <span className="num font-bold text-up"> · {fmtFp(g.fpts)} FP projected</span>}
+      <div className="num mt-0.5 text-muted">
+        {DAILY_STATS.map((c) => `${(g.stats[c.k] ?? 0).toFixed(1)} ${c.label}`).join(' · ')}{!points && fg ? ` · ${fg}` : ''}
       </div>
     </div>
   )
@@ -831,11 +1017,11 @@ function ActivityTab({ leagueId, detail, myTeamId, byId, onOpen }: {
   leagueId: number; detail: LeagueDetail; myTeamId: number; byId: Map<string, Ranked>; onOpen: (id: string) => void
 }) {
   const { leagueVersion } = useData()
-  const act = useLeagueFetch(`act:${leagueId}:${leagueVersion}`, (sig) => fetchActivity(leagueId, 'all', sig))
+  const act = useCachedFetch(leagueVersion ? `act:${leagueId}:${leagueVersion}` : null, `act:${leagueId}`, (sig) => fetchActivity(leagueId, 'all', sig))
   const [view, setView] = useState<'trades' | 'moves'>('trades')
   const [team, setTeam] = useState<number | 'all'>('all')
   if (!detail.source) {
-    return <Card className="p-5 text-sm text-muted">League activity comes from your platform. <Link to="/league" className="text-accent">Connect your ESPN league</Link> to see its trades, adds and drops.</Card>
+    return <Card className="p-5 text-sm text-muted"><Link to="/league" className="text-accent">Connect your league</Link> to see its trades and moves.</Card>
   }
   if (act.error) return <Card className="p-5 text-sm text-down">Couldn't load league activity: {act.error}</Card>
   if (!act.data) return <Loading />
@@ -847,7 +1033,7 @@ function ActivityTab({ leagueId, detail, myTeamId, byId, onOpen }: {
         <Segmented value={view} onChange={setView} options={[{ value: 'trades', label: 'Trades' }, { value: 'moves', label: 'Adds & drops' }]} />
         <Select label="Team" value={team} onChange={(v) => setTeam(v === 'all' ? 'all' : Number(v))}
           options={[{ value: 'all', label: 'All teams' }, ...detail.teams.map((t) => ({ value: t.team_id, label: t.team_id === myTeamId ? `${t.name} (you)` : t.name }))]} />
-        <span className="text-xs text-faint">From ESPN · synced {formatAsOf(detail.source.synced_at)}</span>
+        <span className="text-xs text-faint">From {platformName(detail.source)} · synced {formatAsOf(detail.source.synced_at)}</span>
       </div>
       {rows.length === 0 && <Card className="p-5 text-sm text-muted">Nothing here yet.</Card>}
       {view === 'trades' ? rows.map((x) => (
@@ -896,13 +1082,7 @@ function ActivityTab({ leagueId, detail, myTeamId, byId, onOpen }: {
           ))}
         </Card>
       )}
-      {view === 'trades' && (
-        <p className="px-1 text-xs text-faint">
-          Winning / losing is today's verdict from the trade engine: how much each team's rest-of-season weekly win chances would drop if
-          the trade were undone (players who've moved on count as if still there; open roster spots count as streaming spots).
-          “FP since” is what the incoming players have actually scored since the trade. Player values are today's.
-        </p>
-      )}
+      {view === 'trades' && <p className="px-1 text-xs text-faint">Winning or losing is based on today's values.</p>}
     </div>
   )
 }
@@ -918,10 +1098,10 @@ function TradeSide({ v, team }: { v: NonNullable<ActivityItem['verdict']>; team:
       <span className={`rounded px-1.5 py-0.5 font-bold ${winning ? 'bg-up/15 text-up' : losing ? 'bg-down/15 text-down' : 'bg-gold/15 text-gold'}`}>
         {winning ? 'Winning' : losing ? 'Losing' : v.label === 'Even so far' ? 'Even' : 'Better off'}
       </span>
-      <span className={`num ${g >= 0 ? 'text-up' : 'text-down'}`} title="What this trade is worth to the team today: the change in its weekly win chances if it were undone (rest of season)">
+      <span className={`num ${g >= 0 ? 'text-up' : 'text-down'}`} title="What the trade is worth to this team today">
         {g >= 0 ? '+' : '−'}{Math.abs(g).toFixed(1)} {v.unit}
       </span>
-      {fp != null && <span className="num text-faint" title="Fantasy points the players this team received have scored since the trade (every game, lineup choices aside)">· {fmtFp(fp)} FP since</span>}
+      {fp != null && <span className="num text-faint" title="Points scored by the players received, since the trade">· {fmtFp(fp)} FP since</span>}
     </span>
   )
 }

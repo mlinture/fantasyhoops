@@ -49,6 +49,7 @@ class ProjectionInput:
     expected_return: date | None = None  # source's projected return date (Out players)
     remaining_game_dates: list[date] | None = None  # the team's remaining game dates, to count games before a return
     team_dates: list[date] | None = None  # his team's completed game dates this season (to find absences)
+    minutes_cap: float | None = None  # a minutes restriction from the news (D68)
 
 
 @dataclass
@@ -155,7 +156,8 @@ def games_missed(status: str, remaining: int, acfg: dict[str, float], expected_r
     if status != "out":
         return 0
     if expected_return is not None and remaining_dates is not None:
-        return min(remaining, sum(1 for d in remaining_dates if d < expected_return))
+        # Listed Out = misses his next game even when the source's return date has passed (D73: 0 of 152 played).
+        return min(remaining, max(1, sum(1 for d in remaining_dates if d < expected_return)))
     return min(remaining, int(acfg["out_default_games_missed"]))
 
 
@@ -215,15 +217,24 @@ def adjust_minutes(logs: list[GameLine], inp: ProjectionInput, mpg: float, prior
             start, end, missed = streaks[-1]
             since = [g for g in logs if g.game_date > end]
             before = [g for g in logs if g.game_date < start]
-            if 1 <= len(since) <= int(rc["window_games"]):
-                base = (sum(g.minutes for g in before) / len(before)) if len(before) >= int(rc["min_games_before"]) else prior_mpg
+            played = {g.game_date for g in logs}
+            missed_since = sum(1 for d in inp.team_dates if d > end and d not in played)
+            base0 = (sum(g.minutes for g in before) / len(before)) if len(before) >= int(rc["min_games_before"]) else prior_mpg
+            # A bench player who drops out of the rotation isn't returning from an injury: no ramp for him (D78).
+            real_role = (base0 or 0.0) >= float(rc.get("min_base_minutes", 0.0))
+            # Back, then out again: not a return in progress.
+            still_back = missed_since <= int(rc.get("max_missed_since", 99))
+            if 1 <= len(since) <= int(rc["window_games"]) and real_role and still_back:
+                base = base0
                 last = since[-3:]
                 last_mpg = sum(g.minutes for g in last) / len(last)
                 first_mpg = sum(g.minutes for g in since[:3]) / len(since[:3])
                 rising = last_mpg >= first_mpg - 1.0
                 # Still climbing toward his old level: keep `carry` of the gap. Already past it and still rising: his
                 # current minutes are the best evidence (the old level was a floor, not a ceiling).
-                target = (last_mpg if base and last_mpg >= base else base - (base - last_mpg) * float(rc["carry"])) if base else None
+                past_ok = len(since) >= int(rc.get("min_games_past_base", 1))  # one big game isn't a new role (D78)
+                target = ((last_mpg if past_ok else None) if base and last_mpg >= base
+                          else base - (base - last_mpg) * float(rc["carry"])) if base else None
                 if target and target > mpg and rising:
                     info = {"ramp": {"missed": missed, "games_back": len(since), "before": round(base, 1),
                                      "last3": round(last_mpg, 1), "blend": round(mpg, 1), "projected": round(target, 1)}}
@@ -319,6 +330,9 @@ def project(inp: ProjectionInput, baseline: Baseline, cfg: dict[str, Any]) -> Pr
     mpg, dev = development(prior, mpg, rates, pc)
     if dev:
         adjust["development"] = dev
+    if inp.minutes_cap and mpg > inp.minutes_cap:
+        adjust["minutes"] = {**(adjust.get("minutes") or {}), "restriction": {"cap": inp.minutes_cap, "from": round(mpg, 1)}}
+        mpg = inp.minutes_cap
     usg_mult, adjust["usage"] = usage_adjustment(logs, pc)
     for s in USAGE_STATS:
         rates[s] *= usg_mult

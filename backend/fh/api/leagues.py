@@ -13,40 +13,21 @@ from sqlalchemy.orm import Session
 from ..config import load_config
 from ..db import FantasyTeam, League, Matchup, RosterEntry, TeamStrength
 from ..engine.league import LeagueSettings, week_of
-from ..engine.model import project_week
+from ..engine.model import daily_breakdown, project_week
 from ..engine.team_strength import matchup_odds
 from ..engine.valuation import LOWER_IS_BETTER
-from ..ingest.leagues import (
-    add_player, compute_team_strength, league_calendar, create_league, default_settings, drop_player, load_model, settings_of,
-)
+from ..ingest.leagues import compute_team_strength, delete_league, league_calendar, load_model, settings_of
 from ..ingest.recompute import eastern_today
 from .main import current_run, db, iso
+from .me import visitor_id
+from .security import can_see
 
 router = APIRouter(prefix="/api/leagues", tags=["leagues"])
 
 
 def effective_settings(lg: League, scoring: str | None, cats: str | None, weights: str | None) -> LeagueSettings:
-    """The sample league follows the viewer's scoring (from the League page); real leagues keep their own."""
-    st = settings_of(lg)
-    if not lg.is_sample or scoring not in ("cats", "points"):
-        return st
-    import json as _json
-    from ..engine.valuation import ALL_CATS, PTS_STATS
-    d = st.to_json()
-    if scoring == "points":
-        try:
-            raw = _json.loads(weights or "{}")
-            w = {k: float(raw[k]) for k in PTS_STATS if k in raw}
-        except (ValueError, TypeError) as e:
-            raise HTTPException(422, f"weights must be a JSON object of numbers: {e}") from e
-        if not any(w.values()):
-            raise HTTPException(422, "points scoring needs non-zero weights")
-        d.update(scoring_type="points", points_weights=w)
-    else:
-        cl = [c for c in (cats.split(",") if cats else []) if c in ALL_CATS]
-        if cl:
-            d.update(scoring_type="categories_h2h", categories=cl)
-    return LeagueSettings.from_json(d)
+    """A league's own scoring. (The viewer's scoring only ever applied to the sample league, which is gone: D79.)"""
+    return settings_of(lg)
 
 
 def scoring_key(st: LeagueSettings) -> str:
@@ -68,8 +49,10 @@ def public_source(lg: League) -> dict[str, Any] | None:
 
 
 def get_league(s: Session, league_id: int) -> League:
+    """The league, if this browser may see it (it imported it, D79). Someone else's league looks exactly like a
+    missing one."""
     lg = s.get(League, league_id)
-    if lg is None:
+    if lg is None or not can_see(lg):
         raise HTTPException(404, "league not found")
     return lg
 
@@ -97,34 +80,21 @@ def strength_rows(s: Session, league: League) -> list[TeamStrength]:
 def list_leagues(s: Session = Depends(db)) -> list[dict[str, Any]]:
     out = []
     for lg in s.scalars(select(League).order_by(League.league_id)):
+        if not can_see(lg):
+            continue
         st = settings_of(lg)
+        teams = s.scalars(select(FantasyTeam).where(FantasyTeam.league_id == lg.league_id).order_by(FantasyTeam.fantasy_team_id))
         out.append({"league_id": lg.league_id, "name": lg.name, "is_sample": lg.is_sample, "season": lg.season, "source": public_source(lg),
-                    "num_teams": st.num_teams, "scoring_type": st.scoring_type, "matchup_format": st.matchup_format})
+                    "num_teams": st.num_teams, "scoring_type": st.scoring_type, "matchup_format": st.matchup_format,
+                    "lock_in": bool(st.lock_in), "teams": [{"team_id": t.fantasy_team_id, "name": t.name} for t in teams]})
     return out
-
-
-class CreateLeague(BaseModel):
-    name: str = Field(min_length=1, max_length=96)
-    team_names: list[str]
-    settings: dict[str, Any] = Field(default_factory=dict, description="LeagueSettings fields; missing ones use defaults")
-    rosters: list[list[int]] | None = None
-
-
-@router.post("", status_code=201)
-def new_league(body: CreateLeague, s: Session = Depends(db)) -> dict[str, Any]:
-    settings = LeagueSettings.from_json({**default_settings().to_json(), **body.settings, "num_teams": len(body.team_names)})
-    try:
-        lg = create_league(s, body.name, settings, body.team_names, body.rosters)
-    except ValueError as e:
-        raise HTTPException(422, str(e)) from e
-    return {"league_id": lg.league_id}
 
 
 @router.get("/{league_id}")
 def league_detail(league_id: int, scoring: str | None = None, cats: str | None = None, weights: str | None = None,
                   s: Session = Depends(db)) -> dict[str, Any]:
     lg = get_league(s, league_id)
-    refresh_rosters(s, lg)  # free-agent lists everywhere come from these rosters
+    refreshing = refresh_rosters(s, lg)  # never waits: a stale league re-syncs in the background
     st = effective_settings(lg, scoring, cats, weights)
     teams = list(s.scalars(select(FantasyTeam).where(FantasyTeam.league_id == league_id).order_by(FantasyTeam.fantasy_team_id)))
     roster: dict[int, list[dict[str, Any]]] = {t.fantasy_team_id: [] for t in teams}
@@ -134,7 +104,7 @@ def league_detail(league_id: int, scoring: str | None = None, cats: str | None =
     today = eastern_today()
     cur = week_of(today, ctx_weeks)
     return {
-        "league_id": lg.league_id, "name": lg.name, "is_sample": lg.is_sample, "season": lg.season,
+        "league_id": lg.league_id, "name": lg.name, "is_sample": lg.is_sample, "season": lg.season, "refreshing": refreshing,
         "num_teams": st.num_teams, "scoring_type": st.scoring_type, "matchup_format": st.matchup_format,
         "follows_your_scoring": lg.is_sample,
         "source": public_source(lg),
@@ -214,13 +184,13 @@ def espn_league_id(text: str) -> str:
     return m.group(1)
 
 
-def _sync(s: Session, league_id: str, espn_s2: str | None, swid: str | None) -> dict[str, Any]:
+def _sync(s: Session, league_id: str, espn_s2: str | None, swid: str | None, owner: str | None) -> dict[str, Any]:
     from ..ingest.espn_league import sync_espn
     from ..sources.espn_fantasy import EspnLeagueError
     if bool(espn_s2) != bool(swid):
         raise HTTPException(422, "Private leagues need both espn_s2 and SWID")
     try:
-        out = sync_espn(s, league_id, espn_s2 or None, swid or None)
+        out = sync_espn(s, league_id, espn_s2 or None, swid or None, owner=owner)
     except EspnLeagueError as e:
         raise HTTPException(403 if e.kind == "private" else 404 if e.kind == "not_found" else 502,
                             {"kind": e.kind, "message": str(e)}) from e
@@ -231,51 +201,98 @@ def _sync(s: Session, league_id: str, espn_s2: str | None, swid: str | None) -> 
     return out
 
 
+MAX_LEAGUES_PER_VISITOR = 10
+
+
+def _room_for_one_more(s: Session, vid: str, platform: str, ext_id: str) -> None:
+    mine = [lg for lg in s.scalars(select(League).where(League.owner_visitor_id == vid))]
+    again = any((lg.external or {}).get("platform") == platform and str((lg.external or {}).get("league_id")) == ext_id for lg in mine)
+    if not again and len(mine) >= MAX_LEAGUES_PER_VISITOR:
+        raise HTTPException(409, f"You can import up to {MAX_LEAGUES_PER_VISITOR} leagues. Remove one first.")
+
+
 @router.post("/import/espn", status_code=201)
-def import_espn(body: EspnImport, s: Session = Depends(db)) -> dict[str, Any]:
-    return _sync(s, espn_league_id(body.league), body.espn_s2, body.swid)
+def import_espn(body: EspnImport, vid: str = Depends(visitor_id), s: Session = Depends(db)) -> dict[str, Any]:
+    lid = espn_league_id(body.league)
+    _room_for_one_more(s, vid, "espn", lid)
+    return _sync(s, lid, body.espn_s2, body.swid, vid)
+
+
+class SleeperLookup(BaseModel):
+    username: str = Field(min_length=1, max_length=64)
+
+
+class SleeperImport(BaseModel):
+    league: str = Field(min_length=1, max_length=200, description="Sleeper league link or ID")
+    username: str | None = Field(None, max_length=64, description="the Sleeper username, to find your team")
+
+
+def sleeper_league_id(text: str) -> str:
+    import re
+    t = text.strip()
+    if re.fullmatch(r"\d{6,25}", t):
+        return t
+    m = re.search(r"sleeper\.(?:com|app)/leagues/(\d{6,25})", t, re.I)
+    if not m:
+        raise HTTPException(422, "No Sleeper league ID in that. It looks like sleeper.com/leagues/1234567890...")
+    return m.group(1)
+
+
+def _sleeper_error(e: Exception) -> HTTPException:
+    kind = getattr(e, "kind", "unavailable")
+    return HTTPException(404 if kind in ("not_found", "not_basketball") else 502, {"kind": kind, "message": str(e)})
+
+
+@router.post("/import/sleeper/lookup")
+def sleeper_lookup(body: SleeperLookup) -> dict[str, Any]:
+    """A Sleeper user's basketball leagues this season, to pick one to import."""
+    from ..sources.sleeper import SleeperError, user_leagues
+    season = load_config()["season"]["current"][:4]
+    try:
+        return {"username": body.username.strip(), "leagues": user_leagues(body.username, season)}
+    except SleeperError as e:
+        raise _sleeper_error(e) from e
+
+
+def _sync_sleeper(s: Session, league_id: str, username: str | None, owner: str | None) -> dict[str, Any]:
+    from ..ingest.sleeper_league import sync_sleeper
+    from ..sources.sleeper import SleeperError
+    try:
+        out = sync_sleeper(s, league_id, (username or "").strip() or None, owner=owner)
+    except SleeperError as e:
+        raise _sleeper_error(e) from e
+    except ValueError as e:
+        raise HTTPException(422, {"kind": "unsupported", "message": str(e)}) from e
+    _power_cache.clear()
+    out.pop("strength", None)
+    return out
+
+
+@router.post("/import/sleeper", status_code=201)
+def import_sleeper(body: SleeperImport, vid: str = Depends(visitor_id), s: Session = Depends(db)) -> dict[str, Any]:
+    lid = sleeper_league_id(body.league)
+    _room_for_one_more(s, vid, "sleeper", lid)
+    return _sync_sleeper(s, lid, body.username, vid)
 
 
 @router.post("/{league_id}/sync")
 def resync(league_id: int, s: Session = Depends(db)) -> dict[str, Any]:
     lg = get_league(s, league_id)
     ext = lg.external or {}
+    if ext.get("platform") == "sleeper":
+        return _sync_sleeper(s, ext["league_id"], ext.get("username"), lg.owner_visitor_id)
     if ext.get("platform") != "espn":
         raise HTTPException(409, "only synced leagues can be re-synced")
-    return _sync(s, ext["league_id"], None, None)
+    return _sync(s, ext["league_id"], None, None, lg.owner_visitor_id)
 
 
-# ---------------------------------------------------------------- rosters
-
-class RosterAdd(BaseModel):
-    player_id: int
-    slot: str = "BENCH"
-
-
-@router.post("/{league_id}/teams/{team_id}/roster", status_code=201)
-def roster_add(league_id: int, team_id: int, body: RosterAdd, s: Session = Depends(db)) -> dict[str, Any]:
+@router.delete("/{league_id}")
+def remove_league(league_id: int, s: Session = Depends(db)) -> dict[str, Any]:
+    """Remove a league and everything stored with it, including a private league's ESPN cookies."""
     lg = get_league(s, league_id)
-    team = get_team(s, lg, team_id)
-    if body.slot not in ("BENCH", "IR"):
-        raise HTTPException(422, "slot must be BENCH or IR (daily starters are set by the optimizer)")
-    try:
-        add_player(s, lg, team, body.player_id, body.slot)
-    except ValueError as e:
-        raise HTTPException(409, str(e)) from e
-    compute_team_strength(s, lg, eastern_today())
-    return {"ok": True}
-
-
-@router.delete("/{league_id}/teams/{team_id}/roster/{player_id}")
-def roster_drop(league_id: int, team_id: int, player_id: int, s: Session = Depends(db)) -> dict[str, Any]:
-    lg = get_league(s, league_id)
-    team = get_team(s, lg, team_id)
-    try:
-        drop_player(s, team, player_id)
-    except ValueError as e:
-        raise HTTPException(404, str(e)) from e
-    compute_team_strength(s, lg, eastern_today())
-    return {"ok": True}
+    delete_league(s, lg)
+    _power_cache.clear()
+    return {"deleted": league_id}
 
 
 # ---------------------------------------------------------------- power rankings & team strength
@@ -346,23 +363,68 @@ def power_rankings(league_id: int, scoring: str | None = None, cats: str | None 
 _waiver_cache: dict[tuple, dict[str, Any]] = {}
 
 
-def refresh_rosters(s: Session, lg: League, max_age_minutes: float = 5.0) -> None:
-    """Re-read a synced league if its rosters are more than a few minutes old (D65), so advice never recommends a
-    player someone already picked up. A failed refresh keeps the last sync (the advice still works)."""
+_refreshing: set[int] = set()
+_refresh_lock = __import__("threading").Lock()
+
+
+def refresh_rosters(s: Session, lg: League, max_age_minutes: float | None = None) -> bool:
+    """Keep a synced league's rosters fresh without making anyone wait (D69): requests always answer from the stored
+    rosters; when those are older than a few minutes, one background re-sync starts (the scheduler also re-syncs every
+    `league_sync_minutes`). A failed refresh keeps the last sync."""
     ext = lg.external or {}
-    if ext.get("platform") != "espn" or not ext.get("synced_at"):
-        return
+    if ext.get("platform") not in ("espn", "sleeper") or not ext.get("synced_at"):
+        return False
     from datetime import datetime, timezone
+    max_age = max_age_minutes if max_age_minutes is not None else float(load_config()["schedule"].get("roster_stale_minutes", 3))
     age = (datetime.now(timezone.utc) - datetime.fromisoformat(ext["synced_at"])).total_seconds() / 60
-    if age <= max_age_minutes:
-        return
-    try:
-        from ..ingest.espn_league import sync_espn
-        sync_espn(s, ext["league_id"])
-        s.commit()
-        s.refresh(lg)
-    except Exception:  # noqa: BLE001
-        s.rollback()
+    if age <= max_age:
+        return lg.league_id in _refreshing
+    with _refresh_lock:
+        if lg.league_id in _refreshing:
+            return True
+        _refreshing.add(lg.league_id)
+    espn_id, league_id, platform, username = ext["league_id"], lg.league_id, ext.get("platform"), ext.get("username")
+
+    def work() -> None:
+        try:
+            from ..db import session_scope
+            from ..ingest.espn_league import sync_espn
+            from ..ingest.sleeper_league import sync_sleeper
+            with session_scope() as s2:
+                if platform == "sleeper":
+                    sync_sleeper(s2, espn_id, username)
+                else:
+                    sync_espn(s2, espn_id)
+            from .warm import warm_league
+            warm_league(league_id)
+        except Exception:  # noqa: BLE001 - the stored rosters keep serving
+            pass
+        finally:
+            with _refresh_lock:
+                _refreshing.discard(league_id)
+    __import__("threading").Thread(target=work, daemon=True, name=f"roster-refresh-{league_id}").start()
+    return True
+
+
+_flight_lock = __import__("threading").Lock()
+_flights: dict[tuple, Any] = {}
+
+
+def single_flight(cache: dict, key: tuple, compute: Any, limit: int = 32) -> Any:
+    """Cached per key; concurrent requests for a key that's being computed wait for that one result instead of
+    computing it again (D70: a page load during the background warm-up doesn't double the work)."""
+    if key in cache:
+        return cache[key]
+    with _flight_lock:
+        lock = _flights.setdefault(key, __import__("threading").Lock())
+    with lock:
+        if key not in cache:
+            cache[key] = compute()
+            while len(cache) > limit:
+                cache.pop(next(iter(cache)))
+    with _flight_lock:
+        _flights.pop(key, None)
+    return cache[key]
 
 
 @router.get("/{league_id}/teams/{team_id}/waivers")
@@ -375,13 +437,8 @@ def waivers(league_id: int, team_id: int, scoring: str | None = None, cats: str 
     refresh_rosters(s, lg)
     st = effective_settings(lg, scoring, cats, weights)
     run = current_run(s)
-    roster_sig = hash(tuple(sorted((e.fantasy_team_id, e.player_id) for e in s.scalars(select(RosterEntry).where(RosterEntry.league_id == league_id)))))
-    key = (run.run_id, league_id, team_id, scoring_key(st), roster_sig, eastern_today())
-    if key not in _waiver_cache:
-        _waiver_cache[key] = {"data_as_of": iso(run.data_as_of), **waiver_report(s, lg, team_id, settings=st)}
-        if len(_waiver_cache) > 32:
-            _waiver_cache.pop(next(iter(_waiver_cache)))
-    return _waiver_cache[key]
+    key = (run.run_id, league_id, team_id, scoring_key(st), roster_signature(s, league_id), eastern_today())
+    return single_flight(_waiver_cache, key, lambda: {"data_as_of": iso(run.data_as_of), **waiver_report(s, lg, team_id, settings=st)})
 
 
 @router.get("/{league_id}/teams/{team_id}/strength")
@@ -391,6 +448,42 @@ def team_strength(league_id: int, team_id: int, scoring: str | None = None, cats
     get_team(s, lg, team_id)
     st = effective_settings(lg, scoring, cats, weights)
     run = current_run(s)
+    key = (run.run_id, league_id, team_id, scoring_key(st), roster_signature(s, league_id), eastern_today())
+    return single_flight(_strength_cache, key, lambda: _team_strength(s, lg, team_id, st, run))
+
+
+_strength_cache: dict[tuple, dict[str, Any]] = {}
+
+
+def _so_far(m: Any, team: int, week: Any) -> dict[str, float] | None:
+    """Real totals from the week's days already played (None before the week starts)."""
+    if week is not m.current_week:
+        return None
+    if m.settings.lock_in and m.weights:  # lock-in (D75): the platform's own total so far (locked + latest scores)
+        return {"fpts": round(m.board_teams.get(team, 0.0), 2)} if m.board_teams else None
+    a = m.partial.get(team) or {}
+    out = {k: round(float(v), 2) for k, v in a.items() if not k.startswith("_")}
+    if m.weights:
+        from ..engine.valuation import PROJ_KEY
+        out["fpts"] = round(sum(out.get(PROJ_KEY.get(k, k), 0.0) * w for k, w in m.weights.items()), 2)
+    return out
+
+
+def lockin_rows(m: Any, tw: Any) -> list[dict[str, Any]]:
+    """A lock-in week, player by player (D75): starters by expected locked score, then the bench."""
+    rows = []
+    for pid, d in (tw.detail.get("lockin") or {}).items():
+        p = m.players[pid]
+        rows.append({"player_id": str(pid), "name": p.name, "nba_team": p.nba_team, "injury_status": p.injury_status, **d})
+    rows.sort(key=lambda r: (r["slot"] is None, -r["value"]))
+    return rows
+
+
+def roster_signature(s: Session, league_id: int) -> int:
+    return hash(tuple(sorted((e.fantasy_team_id, e.player_id, e.slot) for e in s.scalars(select(RosterEntry).where(RosterEntry.league_id == league_id)))))
+
+
+def _team_strength(s: Session, lg: League, team_id: int, st: LeagueSettings, run: Any) -> dict[str, Any]:
     m = load_model(s, lg, eastern_today(), finalize=False, settings=st)
     week = m.remaining_weeks[0] if m.remaining_weeks else None
     if week is None:
@@ -427,7 +520,14 @@ def team_strength(league_id: int, team_id: int, scoring: str | None = None, cats
                        "games": round(mine.detail["games"], 2), "ranks": ranks},
         "league_week": {str(t): {k: round(p.mean[k], 4) for k in keys} for t, p in proj.items()},
         "opponent": next((v for v in vs_all if v["team_id"] == opp_id), None),
+        # Day by day, player by player (D70): what the weekly projection above is made of.
+        "daily": {"me": daily_breakdown(m, m.rosters[team_id], week),
+                  "opp": daily_breakdown(m, m.rosters[opp_id], week) if opp_id is not None else None,
+                  "so_far": {"me": _so_far(m, team_id, week), "opp": _so_far(m, opp_id, week) if opp_id is not None else None}},
         "vs_all": vs_all,
+        "lockin": ({"me": lockin_rows(m, mine), "opp": lockin_rows(m, proj[opp_id]) if opp_id is not None else None,
+                    "so_far": {"me": _so_far(m, team_id, week), "opp": _so_far(m, opp_id, week) if opp_id is not None else None}}
+                   if st.lock_in and m.weights else None),
         "lineup": {"day": next_day.isoformat() if next_day else None,
                    "slots": {str(pid): slot for pid, slot in (daily.get(next_day, {}) if next_day else {}).items()},
                    "expected_starts": {str(k): round(v, 2) for k, v in mine.detail.get("starts", {}).items()}},

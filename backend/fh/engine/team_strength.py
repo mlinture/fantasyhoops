@@ -8,10 +8,12 @@ from typing import Any
 
 import numpy as np
 
+from .bonuses import BONUS_STATS
 from .valuation import LOWER_IS_BETTER, PROJ_KEY
 
-# Stats a weekly team total is built from. FG%/FT% come from makes / attempts.
-COUNTING = ("pts", "reb", "ast", "stl", "blk", "fg3m", "tov", "fgm", "fga", "ftm", "fta")
+# Stats a weekly team total is built from. FG%/FT% come from makes / attempts. Bonus events (D75) are per-game
+# probabilities; they only carry weight in leagues that score them.
+COUNTING = ("pts", "reb", "ast", "stl", "blk", "fg3m", "tov", "fgm", "fga", "ftm", "fta") + BONUS_STATS
 # Used only when a player has no stored game-to-game SD: never treat a projection as certain.
 FALLBACK_CV = 0.6
 
@@ -59,7 +61,8 @@ def project_team_week(
         pg, s = per_game[pid], sd.get(pid, {})
         for k in COUNTING:
             tot[k] += n * pg.get(k, 0.0)
-            game_sd = s.get(k, FALLBACK_CV * pg.get(k, 0.0))
+            x = pg.get(k, 0.0)
+            game_sd = math.sqrt(x * (1 - x)) if k in BONUS_STATS else s.get(k, FALLBACK_CV * x)
             var[k] += n * game_sd ** 2
         for c, (m, a) in {"fgp": ("fgm", "fga"), "ftp": ("ftm", "fta")}.items():
             att = n * pg.get(a, 0.0)

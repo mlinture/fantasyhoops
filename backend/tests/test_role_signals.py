@@ -28,7 +28,7 @@ def test_absence_streaks_and_usage():
 def test_minutes_ramp_after_absence():
     cfg = load_config()
     pc = cfg["projection"]
-    dates = [D0 + timedelta(days=i) for i in range(20)]
+    dates = [D0 + timedelta(days=i) for i in range(19)]  # through his last game (a miss after it would stop the ramp)
     # Played 6 games at 32, missed 7, back for 6 games climbing 18 → 28.
     logs = [line(i, 32) for i in range(6)] + [line(13 + i, m) for i, m in enumerate((18, 20, 22, 24, 26, 28))]
     inp = ProjectionInput(1, logs, None, "healthy", 20, 60, team_dates=dates)
@@ -42,6 +42,20 @@ def test_minutes_ramp_after_absence():
     # No absence: unchanged.
     flat = [line(i, 30) for i in range(20)]
     assert adjust_minutes(flat, ProjectionInput(1, flat, None, "healthy", 20, 60, team_dates=dates), 30.0, None, pc)[0] == 30.0
+
+
+def test_no_ramp_for_a_player_back_out_of_the_rotation():
+    """D78: a fringe player misses 6 games, plays one big game, then sits again. That isn't a return from injury."""
+    cfg = load_config()
+    dates = [D0 + timedelta(days=i) for i in range(17)]
+    logs = [line(i, m) for i, m in enumerate((14, 3, 2, 12, 2, 14, 2))] + [line(13, 22)]  # missed 7-12, then 14-16
+    inp = ProjectionInput(1, logs, None, "healthy", 17, 60, team_dates=dates)
+    mpg, info = adjust_minutes(logs, inp, 11.6, None, cfg["projection"])
+    assert "ramp" not in info and mpg == 11.6
+    # Same pattern but he kept playing after the big game: the ramp may apply.
+    logs2 = logs + [line(14, 22), line(15, 23), line(16, 24)]
+    _, info2 = adjust_minutes(logs2, ProjectionInput(1, logs2, None, "healthy", 17, 60, team_dates=dates), 11.6, None, cfg["projection"])
+    assert "ramp" in info2
 
 
 def test_new_starter_minutes_move_up():
