@@ -82,13 +82,13 @@ export default function Team() {
     <div className="space-y-4">
       <LeagueHeader detail={leagueDetail} />
       <nav aria-label="My Team sections" className="sticky top-14 z-20 -mx-4 border-b border-line/60 bg-bg/90 px-4 backdrop-blur-lg">
-        <div role="tablist" className="scrollbar-none flex gap-1 overflow-x-auto">
+        <div role="tablist" className="grid grid-cols-3 gap-1 py-2 sm:flex sm:py-0">
           {TABS.map((t) => {
             const on = t.id === tab
             const badge = t.id === 'waivers' && waivers.data ? waivers.data.drops.length : 0
             return (
               <button key={t.id} role="tab" aria-selected={on} onClick={() => go(t.id)}
-                className={`flex shrink-0 items-center gap-1.5 border-b-2 px-3 py-2.5 text-sm font-semibold transition ${on ? 'border-accent text-accent' : 'border-transparent text-muted hover:text-ink'}`}>
+                className={`flex items-center justify-center gap-1.5 rounded-lg border px-1.5 py-1.5 text-xs font-semibold transition sm:justify-start sm:rounded-none sm:border-0 sm:border-b-2 sm:px-3 sm:py-2.5 sm:text-sm ${on ? 'border-accent bg-accent-soft text-accent sm:bg-transparent' : 'border-line text-muted hover:text-ink sm:border-transparent'}`}>
                 {t.label}
                 {badge > 0 && <span className="grid size-4 place-items-center rounded-full bg-gold text-[10px] font-bold text-black" title="Drop suggestions">{badge}</span>}
               </button>
@@ -225,9 +225,10 @@ function TopTiles({ strength, power, myTeamId }: { strength: TeamStrength | null
 function Tile({ label, value, sub, tone }: { label: string; value: string; sub: string; tone?: 'up' | 'down' }) {
   return (
     <Card className="p-4">
-      <div className="truncate text-xs font-bold uppercase tracking-widest text-muted">{label}</div>
+      {/* Phones: wrap to two lines rather than cutting the text off */}
+      <div className="line-clamp-2 text-xs font-bold uppercase tracking-wider text-muted sm:truncate sm:tracking-widest">{label}</div>
       <div className={`num mt-1 font-display text-3xl font-bold ${tone === 'up' ? 'text-up' : tone === 'down' ? 'text-down' : ''}`}>{value}</div>
-      <div className="truncate text-xs text-faint">{sub}</div>
+      <div className="line-clamp-2 text-xs text-faint sm:truncate">{sub}</div>
     </Card>
   )
 }
@@ -252,14 +253,14 @@ function ThisWeek({ s, detail }: { s: TeamStrength; detail: LeagueDetail }) {
       {!opp || !oppWeek ? (
         <p className="px-4 pb-5 text-sm text-muted">No matchup this week.</p>
       ) : (
-        <div className="scrollbar-none overflow-x-auto">
-          <table className="num w-full min-w-[480px] text-sm">
+        <div className="hscroll">
+          <table className="num w-full text-sm sm:min-w-[480px]">
             <thead>
               <tr className="text-xs text-muted">
                 <th className="px-4 py-2 text-left font-semibold">{detail.scoring_type === 'points' ? '' : 'Category'}</th>
                 <th className="px-2 py-2 text-right font-semibold">You</th>
-                <th className="px-2 py-2 text-right font-semibold">{opp.name}</th>
-                <th className="w-1/3 px-4 py-2 text-left font-semibold">Chance you win it</th>
+                <th className="max-w-[6rem] truncate px-2 py-2 text-right font-semibold sm:max-w-none">{opp.name}</th>
+                <th className="px-2 py-2 text-left font-semibold sm:w-1/3 sm:px-4"><span className="sm:hidden">Win</span><span className="hidden sm:inline">Chance you win it</span></th>
               </tr>
             </thead>
             <tbody>
@@ -270,9 +271,9 @@ function ThisWeek({ s, detail }: { s: TeamStrength; detail: LeagueDetail }) {
                     <td className="px-4 py-2 font-semibold">{statLabel(k)}</td>
                     <td className={`px-2 py-2 text-right ${p >= 0.5 ? 'font-semibold text-ink' : 'text-muted'}`}>{statFmt(k, s.projection.mean[k])}</td>
                     <td className={`px-2 py-2 text-right ${p < 0.5 ? 'font-semibold text-ink' : 'text-muted'}`}>{statFmt(k, oppWeek[k])}</td>
-                    <td className="px-4 py-1.5">
+                    <td className="px-2 py-1.5 sm:px-4">
                       <div className="flex items-center gap-2">
-                        <div className="relative h-2 flex-1 overflow-hidden rounded-full bg-white/5" role="img" aria-label={`${pct(p)} chance`}>
+                        <div className="relative hidden h-2 flex-1 overflow-hidden rounded-full bg-white/5 sm:block" role="img" aria-label={`${pct(p)} chance`}>
                           <div className={`absolute inset-y-0 left-0 rounded-full ${p >= 0.5 ? 'bg-up/70' : 'bg-down/70'}`} style={{ width: `${p * 100}%` }} />
                         </div>
                         <span className={`w-10 text-right text-xs font-semibold ${p >= 0.5 ? 'text-up' : 'text-down'}`}>{pct(p)}</span>
@@ -320,7 +321,7 @@ function DailyCard({ s, detail, onOpen }: { s: TeamStrength; detail: LeagueDetai
           ))}
         </div>
       )}
-      <div className="scrollbar-none flex gap-1.5 overflow-x-auto px-4 pb-3">
+      <div className="hscroll flex gap-1.5 px-4 pb-3">
         {days.map((d) => {
           const on = d.date === cur.date
           const opp = s.daily?.opp?.find((x) => x.date === d.date)
@@ -444,7 +445,7 @@ function DailyTeam({ title, d, points, onOpen }: { title: string; d: DailyDay; p
           {points ? <><b className="text-ink">{fmtFp(d.fpts ?? 0)}</b> projected</> : DAILY_STATS.slice(0, 3).map((c) => `${d.totals[c.k].toFixed(1)} ${c.label}`).join(' · ')}
         </span>
       </div>
-      <div className="scrollbar-none overflow-x-auto">
+      <div className="hscroll">
         <table className={`w-full text-sm ${points ? '' : 'min-w-[560px]'}`}>
           {!points && (
             <thead>
@@ -484,8 +485,8 @@ function PowerTable({ p, myTeamId }: { p: PowerRankings; myTeamId: number }) {
           Tap a team for its breakdown
         </span>
       </div>
-      <div className="scrollbar-none overflow-x-auto">
-        <table className="num w-full min-w-[640px] text-sm">
+      <div className="hscroll">
+        <table className="pin-2 num w-full min-w-[640px] text-sm">
           <thead>
             <tr className="text-xs text-muted">
               <th className="px-4 py-2 text-left font-semibold">#</th>
@@ -565,8 +566,8 @@ function LeagueGrid({ s, detail, myTeamId }: { s: TeamStrength; detail: LeagueDe
         <h2 className="font-display text-xl font-bold uppercase">Week {s.week.number} across the league</h2>
         <span className="text-xs text-faint">projected weekly totals · shaded by rank 1–{n}</span>
       </div>
-      <div className="scrollbar-none overflow-x-auto">
-        <table className="num w-full min-w-[640px] text-sm">
+      <div className="hscroll">
+        <table className="num w-full text-sm" style={{ minWidth: keys.length > 3 ? 160 + 56 * keys.length : undefined }}>
           <thead>
             <tr className="text-xs text-muted">
               <th className="px-4 py-2 text-left font-semibold">Team</th>
@@ -692,8 +693,9 @@ function LiveCard({ leagueId, myTeamId, sq }: { leagueId: number; myTeamId: numb
           {mine.now.games} vs {opp.now.games} games played{live.data_as_of ? ` · ${formatAsOf(live.data_as_of)}` : ''}
         </span>
       </div>
-      <div className="scrollbar-none overflow-x-auto">
-        <table className="num w-full min-w-[480px] text-sm">
+      <div className="hscroll">
+        {/* Wide only when there are many stats: a points league is one column and fits any phone. */}
+        <table className="num w-full text-sm" style={{ minWidth: live.keys.length > 3 ? 150 + 42 * live.keys.length : undefined }}>
           <thead>
             <tr className="text-xs text-muted">
               <th className="px-4 py-2 text-left font-semibold" />
@@ -755,8 +757,8 @@ function StandingsCard({ p, myTeamId, compact, onMore }: { p: PowerRankings; myT
           {official ? `from ${platformName(p.source)}` : 'from completed weeks'}{cats ? ' · records count category wins' : ''} · top {p.playoff_teams} make the playoffs
         </span>
       </div>
-      <div className="scrollbar-none overflow-x-auto">
-        <table className="num w-full min-w-[520px] text-sm">
+      <div className="hscroll">
+        <table className="pin-2 num w-full min-w-[520px] text-sm">
           <thead>
             <tr className="text-xs text-muted">
               <th className="px-4 py-2 text-left font-semibold">#</th>

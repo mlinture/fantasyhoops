@@ -79,9 +79,9 @@ function Steps({ b }: { b: VB }) {
       {total ? (
         <Step n={++n} title="Expected games played (rest of season)">
           <Availability b={b} total />
+          <p className="mt-2 text-xs text-muted">{sgn(b.total.vorp_total, 1)} over waiver level.</p>
           <Formula>
-            {f(b.score.per_game_score, 2)} per game × {f(b.total.expected_games)} games = <b>{f(b.total.total_score, 1)}</b>
-            {' '}({sgn(b.total.vorp_total, 1)} over waiver level)
+            {f(b.score.per_game_score, 1)}/game × {f(b.total.expected_games, 0)} games = <b>{whole(b.total.total_score)}</b>
           </Formula>
         </Step>
       ) : (
@@ -96,17 +96,21 @@ function Steps({ b }: { b: VB }) {
 
       <Step n={++n} title="Scaled to 12–100">
         <p className="text-sm text-muted">
-          Lowest ranked player = 12, best = 100.
+          Lowest ranked player = 12, best = 100. {total ? whole(scale.score) : f(scale.score, 2)} sits{' '}
+          <b className="text-ink">{pct(span(scale))}</b> of the way from the lowest ({total ? whole(scale.pool_low) : f(scale.pool_low, 2)}) to
+          the best ({total ? whole(scale.pool_high) : f(scale.pool_high, 2)}).
         </p>
         <Formula>
-          12 + 88 × ({f(scale.score, 2)} − {f(scale.pool_low, 2)}) ÷ ({f(scale.pool_high, 2)} − {f(scale.pool_low, 2)}) = <b>{f(scale.scaled, 1)}</b>
+          12 + 88 × {f(span(scale), 2)} = <b>{f(scale.scaled, 1)}</b>
         </Formula>
         
         {dyn && scale.age_mult != null && (
           <>
-            <p className="mt-2 text-sm text-muted">Dynasty: adjusted for age.</p>
+            <p className="mt-2 text-sm text-muted">
+              Dynasty: × {f(scale.age_mult, 2)} for age, {sgn(scale.youth_bonus ?? 0, 1)} youth bonus, then rescaled to 12–100.
+            </p>
             <Formula>
-              {f(scale.scaled, 1)} × age factor {f(scale.age_mult, 2)} + youth bonus {f(scale.youth_bonus, 1)} = {f(scale.dynasty_score, 1)} → rescaled to <b>{f(scale.final, 1)}</b>
+              {f(scale.scaled, 1)} → {f(scale.dynasty_score, 1)} → <b>{f(scale.final, 1)}</b>
             </Formula>
           </>
         )}
@@ -194,16 +198,22 @@ function Step({ n, title, children }: { n: number; title: string; children: Reac
   )
 }
 
+/** One short line of arithmetic. Kept short enough to fit a phone; never scrolls. */
 function Formula({ children }: { children: React.ReactNode }) {
-  return <p className="num mt-2 overflow-x-auto rounded-lg bg-white/[0.04] px-3 py-2 text-sm whitespace-nowrap">{children}</p>
+  return <p className="num mt-2 rounded-lg bg-white/[0.04] px-3 py-2 text-sm break-words">{children}</p>
 }
+
+const whole = (x: number) => Math.round(x).toLocaleString()
+/** Where a score falls between the lowest and best ranked players, 0–1. */
+const span = (s: { score: number; pool_low: number; pool_high: number }) =>
+  s.pool_high === s.pool_low ? 0 : (s.score - s.pool_low) / (s.pool_high - s.pool_low)
 
 function StatsTable({ b, points }: { b: VB; points: boolean }) {
   const rows: [string, (StatLine | VB['inputs']['projected']) | null, boolean][] = [
     ['This season', b.inputs.season, false],
-    [`Last ${b.inputs.blend.recent_games} games`, b.inputs.recent, false],
+    [`Last ${b.inputs.blend.recent_games}`, b.inputs.recent, false],
     ['Last season', b.inputs.prior, false],
-    ['Projected (what the value uses)', b.inputs.projected, true],
+    ['Projected', b.inputs.projected, true],
   ]
   type Line = StatLine | VB['inputs']['projected']
   const fp: [string, (l: Line) => string][] = points ? [['FP/G', (l) => f(l.fpts)]] : []
@@ -214,8 +224,8 @@ function StatsTable({ b, points }: { b: VB; points: boolean }) {
     ['3PM', (l) => f(l.tpm)], ['TO', (l) => f(l.tov)], ['FG%', (l) => pct(l.fgp, 1)], ['FT%', (l) => pct(l.ftp, 1)],
   ]
   return (
-    <div className="scrollbar-none overflow-x-auto">
-      <table className="num w-full min-w-[560px] text-xs">
+    <div className="hscroll">
+      <table className="num w-full min-w-[520px] text-xs">
         <thead>
           <tr className="text-muted">
             <th className="py-1 pr-2 text-left font-semibold" />

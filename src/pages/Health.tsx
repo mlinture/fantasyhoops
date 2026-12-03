@@ -70,7 +70,7 @@ function Health() {
       <StatusFlags />
       <Card className="overflow-hidden">
         <h2 className="p-4 pb-2 font-display text-xl font-bold uppercase">Jobs</h2>
-        <div className="scrollbar-none overflow-x-auto">
+        <div className="hscroll">
           <table className="num w-full min-w-[640px] text-sm">
             <thead><tr className="text-xs text-muted">
               <th className="px-4 py-2 text-left font-semibold">Job</th><th className="px-2 py-2 text-left font-semibold">Status</th>

@@ -18,7 +18,7 @@ from sqlalchemy.orm import Session
 from ..db import SavedScoringConfig, VisitorPrefs
 from ..engine.valuation import ALL_CATS, PTS_STATS
 from .main import db, iso
-from .security import public, valid_visitor
+from .security import acting_visitor, public
 
 router = APIRouter(prefix="/api/me", tags=["me"])
 
@@ -28,7 +28,7 @@ MAX_CONFIGS = 25
 
 
 def visitor_id(request: Request, response: Response) -> str:
-    vid = valid_visitor(request.cookies.get(COOKIE)) or secrets.token_urlsafe(24)
+    vid = acting_visitor(request) or secrets.token_urlsafe(24)
     # Re-set on every call so the cookie's lifetime rolls forward while it's being used.
     response.set_cookie(COOKIE, vid, max_age=MAX_AGE, httponly=True, samesite="lax", path="/",
                         secure=public() or request.url.scheme == "https")

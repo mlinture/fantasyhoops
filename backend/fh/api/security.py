@@ -28,6 +28,9 @@ SECRET_FILE = Path(__file__).resolve().parents[2] / "data" / "proxy_secret"
 PROXY_HEADER = "x-fh-proxy-secret"
 CLIENT_IP_HEADER = "x-fh-client-ip"
 CLIENT_HEADER = "x-fh-client"  # the site sends "web" on every request
+# Local development only: act as a given visitor (to see your own leagues on localhost). Honored only on requests that
+# carry the proxy secret; the hosted proxy never forwards it, so browsers can't set it.
+AS_VISITOR_HEADER = "x-fh-as-visitor"
 VISITOR_COOKIE = "fh_vid"
 
 _visitor: ContextVar[str | None] = ContextVar("fh_visitor", default=None)
@@ -54,6 +57,16 @@ def valid_visitor(vid: str | None) -> str | None:
     if vid and len(vid) <= 64 and vid.replace("-", "").replace("_", "").isalnum():
         return vid
     return None
+
+
+def acting_visitor(request: Any) -> str | None:
+    """The visitor for this request: the dev proxy's stand-in (public mode, where the secret was already checked),
+    else the cookie."""
+    if public():
+        stand_in = valid_visitor(request.headers.get(AS_VISITOR_HEADER))
+        if stand_in:
+            return stand_in
+    return valid_visitor(request.cookies.get(VISITOR_COOKIE))
 
 
 def current_visitor() -> str | None:
@@ -147,7 +160,7 @@ def install(app: Any) -> None:
             if hit:
                 return JSONResponse({"detail": "Too many requests. Try again in a minute."}, status_code=429,
                                     headers={"Retry-After": "60"})
-        _visitor.set(valid_visitor(request.cookies.get(VISITOR_COOKIE)))
+        _visitor.set(acting_visitor(request))
         _admin.set(is_admin(request))
         response = await call_next(request)
         for k, v in SECURITY_HEADERS.items():

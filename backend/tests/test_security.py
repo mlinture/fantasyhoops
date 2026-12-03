@@ -100,3 +100,22 @@ def test_rate_limits_per_client_and_in_total():
     assert rate_limited("GET", "/other", "1.1.1.1", rules, lim) is None
     # The window moves on
     assert lim.allow("k", 1, 10, now=0) and not lim.allow("k", 1, 10, now=5) and lim.allow("k", 1, 10, now=11)
+
+
+def test_dev_stand_in_visitor_needs_public_mode_and_the_secret(leagues, monkeypatch):
+    c = client_as(None)
+    stand_in = {"x-fh-as-visitor": "visitor-a"}
+    # Local (non-public) mode ignores it: no cookie, so only the legacy league
+    assert {lg["name"] for lg in c.get("/api/leagues", headers=stand_in).json()} == {"Legacy"}
+    monkeypatch.setenv("FH_PUBLIC", "1")
+    monkeypatch.setenv("FH_PROXY_SECRET", "proxy-secret-for-tests")
+    assert c.get("/api/leagues", headers=stand_in).status_code == 404  # no secret
+    signed = {"x-fh-proxy-secret": "proxy-secret-for-tests", **stand_in}
+    assert {lg["name"] for lg in c.get("/api/leagues", headers=signed).json()} == {"Mine"}
+
+
+def test_hosted_proxy_never_forwards_the_stand_in_header():
+    import re
+    src = open(__file__.replace("backend/tests/test_security.py", "api/proxy.js")).read()
+    allowed = re.search(r"PASS_REQUEST = \[([^\]]*)\]", src).group(1)
+    assert "as-visitor" not in allowed and "x-fh-as-visitor" not in src

@@ -58,3 +58,75 @@ body {
   from { transform: translateX(-100%); }
   to { transform: translateX(300%); }
 }
+
+@layer base {
+  /* Native controls and scrollbars in dark colors (they were bright white on the dark theme). */
+  :root {
+    color-scheme: dark;
+    scrollbar-color: rgb(255 255 255 / 0.15) transparent;
+  }
+  /* Phones: grid and flex children may shrink below their content, so a wide table scrolls inside its own box
+     instead of widening the whole page. Utility classes (min-w-*) still override this. */
+  .grid > * {
+    min-width: 0;
+  }
+}
+
+/* A wide table (or strip) that scrolls sideways inside its own card on phones. The first column stays put and the
+   right edge fades while there's more to see. Nothing outside the card ever scrolls sideways. */
+@property --hs-fade {
+  syntax: '<length>';
+  inherits: false;
+  initial-value: 0px;
+}
+.hscroll {
+  overflow-x: auto;
+  overscroll-behavior-x: contain;
+  scrollbar-width: none;
+}
+.hscroll::-webkit-scrollbar {
+  display: none;
+}
+@media (max-width: 639px) {
+  .hscroll {
+    --hs-fade: 28px;
+    mask-image: linear-gradient(to right, #000 calc(100% - var(--hs-fade)), transparent);
+  }
+  @supports (animation-timeline: scroll()) {
+    .hscroll {
+      animation: hs-fade linear both;
+      animation-timeline: scroll(self inline);
+    }
+  }
+  /* Pinned cells are opaque (so content slides under them) but keep a highlighted row's tint. */
+  .hscroll table :is(th, td):first-child,
+  .hscroll table.pin-2 :is(th, td):nth-child(2) {
+    position: sticky;
+    left: 0;
+    z-index: 1;
+    background-color: var(--color-card);
+    background-image: linear-gradient(var(--row-tint, transparent), var(--row-tint, transparent));
+  }
+  /* Ranked tables: the rank column is narrow and the team name stays in view beside it. */
+  .hscroll table.pin-2 :is(th, td):first-child {
+    width: 2.5rem;
+    min-width: 2.5rem;
+    padding-left: 0.75rem;
+    padding-right: 0.25rem;
+  }
+  .hscroll table.pin-2 :is(th, td):nth-child(2) {
+    left: 2.5rem;
+    box-shadow: 1px 0 0 var(--color-line);
+  }
+  .hscroll tr.bg-accent-soft {
+    --row-tint: var(--color-accent-soft);
+  }
+}
+@keyframes hs-fade {
+  0%, 92% { --hs-fade: 28px; }
+  100% { --hs-fade: 0px; }
+}
+/* Tables meant to scroll keep each row on one line; narrow tables (names that can wrap) are left alone. */
+.hscroll table:is([class*='min-w-'], [style*='min-width']) {
+  white-space: nowrap;
+}

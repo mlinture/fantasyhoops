@@ -177,13 +177,13 @@ function ConnectCard({ initial }: { initial: Platform }) {
         <p className="mt-1 text-sm text-muted">Imports scoring, rosters, schedule and standings.</p>
       </div>
 
-      <div role="tablist" aria-label="Platform" className="scrollbar-none flex gap-1.5 overflow-x-auto px-5">
+      <div role="tablist" aria-label="Platform" className="grid grid-cols-4 gap-1 px-3 sm:flex sm:gap-1.5 sm:px-5">
         {PLATFORMS.map((x) => {
           const on = x.id === tab
           return (
             <button
               key={x.id} role="tab" id={`tab-${x.id}`} aria-selected={on} aria-controls="platform-panel" onClick={() => setTab(x.id)}
-              className={`flex shrink-0 items-center gap-1.5 rounded-t-xl border border-b-0 px-4 py-2 font-display text-base font-bold uppercase tracking-wide transition ${on ? 'text-white' : 'border-transparent text-muted hover:text-ink'}`}
+              className={`flex shrink-0 flex-col items-center justify-center gap-0.5 rounded-t-xl border border-b-0 px-1 py-2 font-display text-sm font-bold uppercase tracking-wide transition sm:flex-row sm:gap-1.5 sm:px-4 sm:text-base ${on ? 'text-white' : 'border-transparent text-muted hover:text-ink'}`}
               style={on ? { background: x.color, borderColor: x.color } : undefined}
             >
               {x.label}

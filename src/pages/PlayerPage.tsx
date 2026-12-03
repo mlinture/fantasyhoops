@@ -321,7 +321,7 @@ function RecentGames({ detail, weights }: { detail: PlayerDetail | null; weights
       ) : games.length === 0 ? (
         <p className="px-4 pb-5 text-sm text-muted">No games this season yet.</p>
       ) : (
-        <div className="scrollbar-none overflow-x-auto">
+        <div className="hscroll">
           <table className="num w-full min-w-[560px] text-sm">
             <thead>
               <tr className="text-xs text-muted">
@@ -374,7 +374,7 @@ function PlayerTabStrip({ currentId, all }: { currentId: string; all: Ranked[] }
   }
 
   return (
-    <div role="tablist" aria-label="Open players" className="scrollbar-none -mx-1 flex items-center gap-1.5 overflow-x-auto px-1 pb-2">
+    <div role="tablist" aria-label="Open players" className="flex flex-wrap items-center gap-1.5 pb-2">
       {open.map((r) => {
         const on = r.player.id === currentId
         return (
@@ -389,13 +389,13 @@ function PlayerTabStrip({ currentId, all }: { currentId: string; all: Ranked[] }
               className="flex items-center gap-2 py-1 pr-1 pl-1.5"
             >
               <Avatar player={r.player} size={24} />
-              <span className={`max-w-28 truncate text-sm font-semibold ${on ? 'text-accent' : ''}`}>{shortName(r.player.name)}</span>
-              <PosChip pos={r.player.pos[0]} />
+              <span className={`max-w-28 truncate text-sm font-semibold ${on ? 'text-accent' : 'hidden sm:inline'}`}>{shortName(r.player.name)}</span>
+              <span className={on ? '' : 'hidden sm:inline'}><PosChip pos={r.player.pos[0]} /></span>
             </button>
             <button
               onClick={() => onClose(r.player.id)}
               aria-label={`Close ${r.player.name}`}
-              className="mr-1 grid size-6 place-items-center rounded-full text-xs text-muted hover:bg-white/10 hover:text-ink"
+              className={`mr-1 size-6 place-items-center rounded-full text-xs text-muted hover:bg-white/10 hover:text-ink ${on ? 'grid' : 'hidden sm:grid'}`}
             >
               ✕
             </button>
@@ -521,7 +521,16 @@ function SectionNav({ points }: { points: boolean }) {
   }
 
   return (
-    <nav aria-label="Sections" className="scrollbar-none -mx-1 flex gap-1 overflow-x-auto px-1">
+    <>
+    {/* Phones: one compact menu instead of a row of tabs */}
+    <label className="mb-2 flex items-center gap-2 sm:hidden">
+      <span className="text-xs font-semibold text-muted">Jump to</span>
+      <select value={active} onChange={(e) => jump(e.target.value as SectionId)}
+        className="flex-1 rounded-lg border border-line bg-panel px-2.5 py-1.5 text-sm font-semibold text-ink">
+        {sections.map((s) => <option key={s.id} value={s.id}>{s.label}</option>)}
+      </select>
+    </label>
+    <nav aria-label="Sections" className="hidden gap-1 sm:flex sm:flex-wrap">
       {sections.map((s) => {
         const on = s.id === active
         return (
@@ -536,6 +545,7 @@ function SectionNav({ points }: { points: boolean }) {
         )
       })}
     </nav>
+    </>
   )
 }
 

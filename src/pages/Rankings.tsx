@@ -87,12 +87,12 @@ export default function Rankings() {
 
       <div className="sticky top-14 z-20 -mx-4 mt-6 border-b border-line/60 bg-bg/90 px-4 py-3 backdrop-blur-lg">
         <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
-          <div className="scrollbar-none -mx-1 flex gap-1.5 overflow-x-auto px-1">
+          <div className="grid grid-cols-6 gap-1 sm:flex sm:flex-wrap sm:gap-1.5">
             {POSITIONS.map((p) => (
               <button
                 key={p}
                 onClick={() => setPos(p)}
-                className={`shrink-0 rounded-full border px-3.5 py-1 text-sm font-semibold transition ${
+                className={`shrink-0 rounded-full border px-0 py-1 text-xs font-semibold transition sm:px-3.5 sm:text-sm ${
                   pos === p ? 'border-accent bg-accent-soft text-accent' : 'border-line text-muted hover:text-ink'
                 }`}
               >
@@ -170,8 +170,8 @@ function Row({ r, cats, statView, owner, mine }: {
   const sz = r.season
   const showSeason = statView === 'season' && !!sz
   return (
-    <button onClick={() => nav(`/player/${p.id}`)} className="flex w-full items-center gap-3 px-3 py-2.5 text-left transition hover:bg-white/[0.03] sm:px-4">
-      <div className="num w-7 shrink-0 text-center font-display text-xl font-bold text-faint">{r.rank}</div>
+    <button onClick={() => nav(`/player/${p.id}`)} className="flex w-full items-center gap-2 px-2.5 py-2.5 text-left transition hover:bg-white/[0.03] sm:gap-3 sm:px-4">
+      <div className="num w-6 shrink-0 text-center font-display text-lg font-bold text-faint sm:w-7 sm:text-xl">{r.rank}</div>
       <Avatar player={p} size={40} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2">
@@ -179,15 +179,26 @@ function Row({ r, cats, statView, owner, mine }: {
           <InjuryTag player={p} />
           {owner !== undefined && (
             <span title={owner ? `On ${owner.name} in your league` : 'Free agent in your league'}
-              className={`shrink-0 rounded px-1.5 py-px text-[10px] font-bold ${mine ? 'bg-accent-soft text-accent' : owner ? 'bg-white/5 text-faint' : 'bg-up/15 text-up'}`}>
+              className={`hidden shrink-0 rounded px-1.5 py-px text-[10px] font-bold sm:inline ${mine ? 'bg-accent-soft text-accent' : owner ? 'bg-white/5 text-faint' : 'bg-up/15 text-up'}`}>
               {mine ? 'YOURS' : owner ? owner.name : 'FA'}
             </span>
           )}
         </div>
         <div className="num flex items-center gap-1.5 text-xs text-muted">
           <PosChips r={r} />
+          {/* Phones: who owns him sits here, so the name gets the full width */}
+          {owner !== undefined && (
+            <span className={`shrink-0 rounded px-1 text-[10px] font-bold sm:hidden ${mine ? 'bg-accent-soft text-accent' : owner ? 'bg-white/5 text-faint' : 'bg-up/15 text-up'}`}>
+              {mine ? 'YOURS' : owner ? owner.name : 'FA'}
+            </span>
+          )}
           <span className="truncate">
-            {p.team}{p.age != null && ` · ${p.age}y`}
+            {/* Phones: just the one number that matters most (the team logo is on the photo) */}
+            <span className="sm:hidden">
+              {!cats && <><b className="text-ink/80">{fmtFp(r.fpts)}</b> FP/G</>}
+              {cats && (sz ? `${sz.pts}/${sz.reb}/${sz.ast}` : p.team)}
+            </span>
+            <span className="hidden sm:inline">{p.team}{p.age != null && ` · ${p.age}y`}</span>
             <span className="hidden sm:inline">
               {' · '}
               {sz ? `${sz.gp} GP · ${sz.min} min` : 'no games yet'}
